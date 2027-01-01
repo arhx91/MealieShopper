@@ -42,7 +42,7 @@ from typing import Any
 
 import aiosqlite
 
-from . import ah, audit, auth, compute, mealie, nutrition, offer_courses, recipe_diet, tasks
+from . import ah, audit, auth, compute, error_message, mealie, nutrition, offer_courses, recipe_diet, tasks
 from .i18n import tr
 
 log = logging.getLogger(__name__)
@@ -93,6 +93,9 @@ COLUMN_MIGRATIONS: tuple[tuple[str, str, str], ...] = (
     # welke tags MealieShopper zelf in Mealie zette (`{"added": [...], "declined": [...]}`).
     ("mealie_recipe_nutrition", "derived", "TEXT"),
     ("mealie_recipe_nutrition", "auto_tags", "TEXT"),
+    # 4.34.2: welke versie van de dieetregels (`recipe_diet.RULES_VERSION`) `derived` bepaalde; een oudere of lege waarde laat
+    # de volgende ronde het recept één keer opnieuw inlezen.
+    ("mealie_recipe_nutrition", "derived_version", "INTEGER"),
 )
 
 _refresh_task: asyncio.Task[Any] | None = None
@@ -209,12 +212,12 @@ async def remember(recipe: dict[str, Any]) -> None:
             await conn.execute(
                 """
                 INSERT INTO mealie_recipe_nutrition (recipe_id, slug, name, updated_at, kcal, card, fetched_at, nutrition,
-                  tags, categories, minutes, created_at, rating, derived)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                  tags, categories, minutes, created_at, rating, derived, derived_version)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(recipe_id) DO UPDATE SET slug = excluded.slug, name = excluded.name, updated_at = excluded.updated_at,
                   kcal = excluded.kcal, card = excluded.card, fetched_at = excluded.fetched_at, nutrition = excluded.nutrition,
                   tags = excluded.tags, categories = excluded.categories, minutes = excluded.minutes, created_at = excluded.created_at,
-                  rating = excluded.rating, derived = excluded.derived
+                  rating = excluded.rating, derived = excluded.derived, derived_version = excluded.derived_version
                 """,
                 (
                     recipe_id,
@@ -227,6 +230,7 @@ async def remember(recipe: dict[str, Any]) -> None:
                     json.dumps(found),
                     *_facts_params(_facts(recipe)),
                     json.dumps(recipe_diet.classify(recipe_diet.ingredient_lines(recipe))),
+                    recipe_diet.RULES_VERSION,
                 ),
             )
             await conn.commit()
@@ -396,13 +400,15 @@ async def _run_refresh() -> None:
             if meta is not None and meta["base"] != base:
                 await conn.execute("DELETE FROM mealie_recipe_nutrition")  # een ander Mealie: begin opnieuw
                 await conn.commit()
-            rows = await conn.execute_fetchall("SELECT recipe_id, updated_at, fetched_at, nutrition, derived FROM mealie_recipe_nutrition")
-        known = {row["recipe_id"]: (row["updated_at"], row["fetched_at"], row["nutrition"], row["derived"]) for row in rows}
+            rows = await conn.execute_fetchall(
+                "SELECT recipe_id, updated_at, fetched_at, nutrition, derived, derived_version FROM mealie_recipe_nutrition"
+            )
+        known = {row["recipe_id"]: (row["updated_at"], row["fetched_at"], row["nutrition"], row["derived"], row["derived_version"]) for row in rows}
         now = time.time()
 
         def stale(summary: dict[str, Any]) -> bool:
             row = known.get(str(summary.get("id") or ""))
-            if row is None or row[2] is None or row[3] is None:  # nieuw, van vóór 4.7.0 (alleen de kcal) of van vóór 4.22.0
+            if row is None or row[2] is None or row[3] is None or row[4] != recipe_diet.RULES_VERSION:
                 return True
             stamp = _stamp(summary)
             return stamp != row[0] if stamp else now - row[1] > STALE_WITHOUT_STAMP
@@ -451,7 +457,7 @@ async def _run_refresh() -> None:
         raise
     except Exception as exc:  # noqa: BLE001 - de volgende zoekopdracht toont de fout of probeert het opnieuw
         log.warning("Calorieën van de recepten inlezen mislukt: %s", exc)
-        _refresh.update(error=str(exc)[:200] or tr("mislukt", "failed"), failedAt=time.time())
+        _refresh.update(error=error_message.shown(exc)[:200] or tr("mislukt", "failed"), failedAt=time.time())
 
 
 async def _fresh(wait: float) -> dict[str, int] | None:
@@ -460,9 +466,13 @@ async def _fresh(wait: float) -> dict[str, int] | None:
     base = await mealie.mealie_url()
     async with _connect() as conn:
         meta = await auth.fetchone(conn, "SELECT base, synced_at FROM mealie_recipe_nutrition_meta WHERE id = 1")
-        # Een rij zonder tags (vóór 4.20.0) of zonder `derived` (vóór 4.22.0): de eerste ronde daarna vult ze, ook als de cache
-        # verder bij is.
-        unfilled = await auth.fetchone(conn, "SELECT 1 FROM mealie_recipe_nutrition WHERE tags IS NULL OR derived IS NULL LIMIT 1")
+        # Een rij zonder tags (vóór 4.20.0), zonder `derived` (vóór 4.22.0) of van een oudere versie van de dieetregels: de eerste
+        # ronde daarna vult of herberekent ze, ook als de cache verder bij is.
+        unfilled = await auth.fetchone(
+            conn,
+            "SELECT 1 FROM mealie_recipe_nutrition WHERE tags IS NULL OR derived IS NULL OR derived_version IS NULL OR derived_version != ? LIMIT 1",
+            (recipe_diet.RULES_VERSION,),
+        )
     fresh = meta is not None and meta["base"] == (base or "") and time.time() - meta["synced_at"] < INDEX_TTL and unfilled is None
     task = refresh_running()
     if task is None and not fresh and time.time() - _refresh["failedAt"] >= RETRY_AFTER:
@@ -871,7 +881,7 @@ async def _run_backfill() -> None:
                 failures += 1
                 _backfill["failed"] += 1
                 if failures >= MAX_FAILURES_IN_A_ROW:
-                    _finish("error", str(exc)[:200])
+                    _finish("error", error_message.shown(exc)[:200] or tr("mislukt", "failed"))
                     return
             finally:
                 _backfill["checked"] += 1
@@ -881,7 +891,7 @@ async def _run_backfill() -> None:
         raise
     except Exception as exc:  # noqa: BLE001 - de stand toont de fout
         log.warning("Voedingswaarden aanvullen mislukt: %s", exc)
-        _finish("error", str(exc)[:200] or tr("mislukt", "failed"))
+        _finish("error", error_message.shown(exc)[:200] or tr("mislukt", "failed"))
     finally:
         await audit.record(
             kind="outbound",

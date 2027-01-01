@@ -1,5 +1,6 @@
 """Gedeelde pytest-fixtures voor de tests van MealieShopper."""
 
+import gc
 import ipaddress
 import os
 import shutil
@@ -26,7 +27,7 @@ os.environ.setdefault("MEALIESHOPPER_SHARED_PRICES", "false")
 import loop_watch
 import volume
 
-from mealieshopper import ah_orders, auth, prices
+from mealieshopper import ah_orders, auth, connector_status, prices, urls
 from mealieshopper import app as app_module
 from mealieshopper.app import create_app
 
@@ -138,6 +139,16 @@ def no_network_attempts(network_guard: None) -> Iterator[None]:
 
 
 @pytest.fixture(autouse=True)
+def collect_finished_test_cycles() -> None:
+    """Ruimt dode cycli van eerdere apps en mocks op voordat de volgende test een event loop start.
+
+    De suite maakt duizenden apps in een proces, anders dan productie. Hun achtergebleven cycli mogen geen volle
+    GC-ronde veroorzaken tijdens een aanvraag van de volgende test. Automatische GC blijft tijdens de test aan.
+    """
+    gc.collect()
+
+
+@pytest.fixture(autouse=True)
 def fresh_auth_state() -> None:
     """Elke test begint zonder onthouden database en geheimen.
 
@@ -145,6 +156,20 @@ def fresh_auth_state() -> None:
     instelt en `auth.ensure_db()` aanroept, mag niet leunen op de vlag van een eerdere test.
     """
     auth.forget_runtime_state()
+    connector_status._outages.clear()
+
+
+@pytest.fixture(autouse=True)
+def public_dns(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Elke naam in de link van een recept wijst naar een openbaar adres, zonder DNS. Een IP-adres blijft zichzelf."""
+
+    async def lookup(host: str, port: int) -> list[str]:
+        try:
+            return [str(ipaddress.ip_address(host))]
+        except ValueError:
+            return ["93.184.216.34"]
+
+    monkeypatch.setattr(urls, "_lookup", lookup)
 
 
 @pytest.fixture(autouse=True)

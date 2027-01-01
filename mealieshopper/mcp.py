@@ -22,6 +22,7 @@ from . import (
     ah_recipes,
     auth,
     crisp,
+    error_message,
     jumbo,
     jumbo_lists,
     jumbo_orders,
@@ -557,6 +558,11 @@ async def tool_jumbo_basket(args: dict[str, Any]) -> Any:
     return await jumbo.get_cart()
 
 
+async def tool_jumbo_open_orders(args: dict[str, Any]) -> Any:
+    await _jumbo_linked()
+    return {"orders": await jumbo.get_open_orders()}
+
+
 async def tool_picnic_deliveries(args: dict[str, Any]) -> Any:
     await _picnic_linked()
     return {"deliveries": await picnic.get_deliveries(current_only=bool(args.get("current_only")))}
@@ -721,9 +727,9 @@ async def tool_get_price_history(args: dict[str, Any]) -> Any:
 
 async def tool_import_recipe(args: dict[str, Any]) -> Any:
     # Een assistent kan door een tekst op een webpagina op het verkeerde been worden gezet; adressen op
-    # je eigen netwerk laten we daarom niet door Mealie ophalen (urls.public_http_url).
+    # je eigen netwerk laten we daarom niet door Mealie ophalen (urls.check_public_url).
     try:
-        url = urls.public_http_url(_text(args.get("url"), 2000))
+        url = await urls.check_public_url(_text(args.get("url"), 2000))
     except urls.UnsafeUrl as exc:
         raise ToolError(str(exc)) from exc
     slug = await mealie.import_from_url(url)
@@ -1116,10 +1122,22 @@ TOOLS: dict[str, dict[str, Any]] = {
         "handler": tool_get_jumbo_order,
     },
     "get_jumbo_basket": {
-        "description": "Het winkelmandje bij Jumbo: producten, aantallen en totaal. Live opgehaald; er wordt niets aan veranderd.",
+        "description": (
+            "Het actieve winkelmandje bij Jumbo: producten, aantallen en totaal. Pas je een open bestelling aan, dan is dat het "
+            "mandje van die bestelling (basketType AMENDORDER, amendOrderId). Live opgehaald; er wordt niets aan veranderd."
+        ),
         "inputSchema": _schema(),
         "annotations": {**READ_ONLY, "title": "Jumbo-mandje"},
         "handler": tool_jumbo_basket,
+    },
+    "list_jumbo_open_orders": {
+        "description": (
+            "De open Jumbo-bestellingen: geplaatst en nog niet bezorgd, de eerstvolgende eerst, met datum, bezorgwijze, status en totaal "
+            "(zonder adres). Live opgehaald; er wordt niets aan veranderd."
+        ),
+        "inputSchema": _schema(),
+        "annotations": {**READ_ONLY, "title": "Open Jumbo-bestellingen"},
+        "handler": tool_jumbo_open_orders,
     },
     "get_ah_basket": {
         "description": "Het AH-mandje: de producten die via MealieShopper of de AH-app op je Albert Heijn-boodschappenlijst staan (naam en aantal). Uit de lokale kopie, met het tijdstip van de laatste synchronisatie.",
@@ -1283,9 +1301,9 @@ async def call_tool(name: str, arguments: Any) -> dict[str, Any]:
     except ToolError as exc:
         return {"content": [{"type": "text", "text": str(exc)}], "isError": True}
     except (TypeError, ValueError) as exc:
-        return {"content": [{"type": "text", "text": f"Ongeldige invoer: {exc}"}], "isError": True}
+        return {"content": [{"type": "text", "text": f"Ongeldige invoer: {error_message.shown(exc)}".rstrip(": ")}], "isError": True}
     except Exception as exc:  # noqa: BLE001 - Mealie en AH zijn externe diensten; de AI mag de fout lezen
-        return {"content": [{"type": "text", "text": _text(exc, 500) or "Er ging iets mis"}], "isError": True}
+        return {"content": [{"type": "text", "text": _text(error_message.shown(exc), 500) or "Er ging iets mis"}], "isError": True}
 
 
 # --- JSON-RPC ------------------------------------------------------------------------------------
@@ -1322,7 +1340,7 @@ async def handle_message(message: Any) -> dict[str, Any] | None:
                     "MealieShopper koppelt Mealie aan Albert Heijn, Picnic en Jumbo. Gebruik de tools om het weekmenu, "
                     "recepten, AH-lijstjes, AH-producten, het AH-mandje, bestellingen en kassabonnen te bekijken "
                     "(die laatste drie komen uit een lokale kopie met een tijdstip), Picnic-producten, -favorieten, -mandje, -leveringen, -bezorgmomenten en -recepten "
-                    "en Jumbo-producten en -mandje live te bekijken en om een recept in Mealie te importeren. "
+                    "en Jumbo-producten, -mandje en open bestellingen live te bekijken en om een recept in Mealie te importeren. "
                     "Het AH-mandje vullen kan niet via deze server, en het Picnic- en Jumbo-mandje ook niet."
                 ),
             },
