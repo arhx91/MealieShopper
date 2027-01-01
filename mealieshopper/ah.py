@@ -14,7 +14,7 @@ from urllib.parse import unquote, urlencode, urlparse
 
 import httpx
 
-from . import auth, deals, http_client, nutrition, recipe_diet, tasks
+from . import auth, connector_status, deals, http_client, nutrition, recipe_diet, tasks
 from .i18n import tr
 from .packs import (  # noqa: F401 - blijft hier bereikbaar voor bestaande aanroepers
     LARGE_PACK_COUNT,
@@ -229,6 +229,11 @@ FAVORITE_LIST_QUERY = """
 _CODE_PARAM_RE = re.compile(r"(?:^|[?&#\s'\"(])code=([^&\s'\"<>)]+)")
 
 
+def has_oauth_code_param(value: str) -> bool:
+    """Staat er een `code=...` in de geplakte tekst (een URL, een console-regel of een koptekst)?"""
+    return bool(_CODE_PARAM_RE.search(str(value or "")))
+
+
 def extract_oauth_code(value: str) -> str:
     """Haal de OAuth code uit een geplakte URL, console-regel of kale code.
 
@@ -385,6 +390,7 @@ def _reject_if_token(status: int, body: str, token: str | None, message: str) ->
         raise TokenRejected(message)
 
 
+@connector_status.observe("ah", "public")
 async def _anonymous(call: Callable[[str], Awaitable[T]]) -> T:
     """`call(token)` met het anonieme token. Weigert AH dat token, dan één keer opnieuw met een vers token."""
     token = await get_token()
@@ -417,7 +423,10 @@ async def _request_json(method: str, url: str, **kwargs: Any) -> Any:
         body = response.text[:500]
         _reject_if_token(response.status_code, body, _bearer(kwargs.get("headers")), f"{response.status_code}: {body}")
         raise AhHttpError(f"{response.status_code}: {body}", response.status_code)
-    return response.json()
+    try:
+        return response.json()
+    except ValueError as exc:
+        raise RuntimeError(tr("AH gaf een antwoord in een onbekend formaat", "AH returned an answer in an unknown format")) from exc
 
 
 async def get_token() -> str:
@@ -449,6 +458,7 @@ async def get_user_token() -> str:
     return await tasks.shielded(_refresh_user_token())
 
 
+@connector_status.observe("ah", "authentication", authenticated=True, auth_errors=(TokenRejected,))
 async def _refresh_user_token() -> str:
     """Het gebruikerstoken vernieuwen met het refresh-token en het vervangen refresh-token bewaren, achter het slot."""
     global user_token_cache
@@ -458,7 +468,7 @@ async def _refresh_user_token() -> str:
             return cached  # een ander verzoek vernieuwde het net
         refresh_token: str = await configured_refresh_token()
         if not refresh_token:
-            raise RuntimeError(
+            raise connector_status.NotLinked(
                 tr(
                     "AH account niet gekoppeld. De beheerder koppelt het bij Instellingen > Koppelen > Albert Heijn.",
                     "AH account not linked. The admin links it under Settings > Link > Albert Heijn.",
@@ -502,6 +512,8 @@ async def unlink() -> dict[str, Any]:
     await auth.delete_secret("AH_REFRESH_TOKEN")
     user_token_cache = None
     from_environment = bool(environ.get("AH_REFRESH_TOKEN", "").strip())
+    if not from_environment:
+        connector_status.unlinked("ah", keep=("public", "offers"))
     return {"connected": from_environment, "fromEnvironment": from_environment}
 
 
@@ -578,6 +590,8 @@ def _cache_user_token(result: dict[str, Any]) -> None:
     global user_token_cache
     access: str = str(result.get("accessToken") or "")
     user_token_cache = TokenCache(token=access, expires_at=time.time() + max(0, int(result.get("expiresIn") or 3600) - 60)) if access else None
+    if access:
+        connector_status.recovered("ah", "authentication", authenticated=True)
 
 
 async def auth_status(verify: bool = False) -> dict[str, Any]:
@@ -605,6 +619,8 @@ async def _verify_stored_token() -> dict[str, Any]:
             await _store_rotated_refresh_token(token, result.get("refreshToken"))
             if result.get("accessToken"):
                 _cache_user_token(result)
+    if not result.get("ok"):
+        connector_status.failed("ah", "authentication")
     return {
         "connected": bool(result.get("ok")),
         "verified": True,
@@ -1061,17 +1077,43 @@ BONUS_PROMOTION_TYPES = frozenset({"NATIONAL", "AHONLINE"})
 _SINGLE_UNIT_MECHANICS = (deals.PERCENT, deals.AMOUNT_OFF, deals.FIXED)
 
 
-def _promotion_label(promotion: dict[str, Any]) -> str:
-    """De actietekst zoals AH hem op het schildje zet: "50% korting", "2 voor 2.99", "voor 1.99", "online Bonus"."""
-    labels = promotion.get("promotionLabels") or []
-    first = labels[0] if labels and isinstance(labels[0], dict) else {}
-    parts = (first.get(key) for key in ("title", "topText", "centerText", "bottomText"))
-    return " ".join(str(part).strip() for part in parts if part and str(part).strip())
+def _promotion_labels(promotion: dict[str, Any]) -> list[str]:
+    """De actieteksten zoals AH ze op het schildje zet: "50% korting", "2 voor 2.99", "voor 1.99", "online Bonus". Meestal een, bij een
+    actie met staffels meer, zoals "2 stuks 60%" en "1 stuk 50%" (november 2026)."""
+    texts: list[str] = []
+    for label in promotion.get("promotionLabels") or []:
+        if not isinstance(label, dict):
+            continue
+        parts = (label.get(key) for key in ("title", "topText", "centerText", "bottomText"))
+        text: str = " ".join(str(part).strip() for part in parts if part and str(part).strip())
+        if text:
+            texts.append(text)
+    return texts
 
 
 def _amount(node: Any) -> float | None:
     value = node.get("amount") if isinstance(node, dict) else None
     return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+
+def _label_unit_price(mechanic: dict[str, Any], regular: float | None, now: float | None, unit_size: Any) -> float | None:
+    """Wat een stuk kost met deze actie (bij het minimumaantal), of None als dat niet uit te rekenen is."""
+    if mechanic["type"] == deals.PER_MEASURE:
+        return deals.pack_price(mechanic, unit_size)
+    return deals.effective_unit_price(mechanic, regular, now)
+
+
+def _best_label(choices: list[tuple[str, dict[str, Any]]], regular: float | None, now: float | None, unit_size: Any) -> tuple[str, dict[str, Any]]:
+    """De actietekst met de hoogste korting: de laagste prijs per stuk. Bij gelijk, of als geen enkele prijs uit te rekenen is, de
+    eerste, in de volgorde van AH. Zonder actietekst een lege tekst."""
+    if len(choices) <= 1:
+        return choices[0] if choices else ("", deals.parse_mechanic(""))
+
+    def key(choice: tuple[str, dict[str, Any]]) -> tuple[bool, float]:
+        price: float | None = _label_unit_price(choice[1], regular, now, unit_size)
+        return (price is None, price if price is not None else 0.0)
+
+    return min(choices, key=key)
 
 
 def _promotion_products(promotion: dict[str, Any]) -> list[dict[str, Any]]:
@@ -1080,9 +1122,9 @@ def _promotion_products(promotion: dict[str, Any]) -> list[dict[str, Any]]:
     AH geeft per product de normale prijs (ook voor volgende week, als de actie nog niet loopt). De actieprijs rekenen we uit de
     actietekst uit als dat zonder voorwaarde kan (25% korting, €1 korting, voor 1.99); bij een actie met een minimumaantal
     (2 voor 3, 2e halve prijs) blijft de prijs de normale prijs, zoals AH hem ook toont, en rekent `deals` de prijs per stuk uit.
+    Heeft de actie staffels, dan telt per product de hoogste korting (`_best_label`).
     """
-    label = _promotion_label(promotion)
-    mechanic = deals.parse_mechanic(label)
+    choices: list[tuple[str, dict[str, Any]]] = [(text, deals.parse_mechanic(text)) for text in _promotion_labels(promotion)]
     valid_from = promotion.get("periodStart") or None
     valid_until = _bonus_end({"bonusEndDate": promotion.get("periodEnd")})
     products = []
@@ -1095,6 +1137,7 @@ def _promotion_products(promotion: dict[str, Any]) -> list[dict[str, Any]]:
         price = item.get("price") if isinstance(item.get("price"), dict) else {}
         now, regular = _amount(price.get("now")), _amount(price.get("was"))
         regular = regular if regular is not None else now
+        label, mechanic = _best_label(choices, regular, now, item.get("salesUnitSize"))
         unit = None
         if mechanic["type"] in _SINGLE_UNIT_MECHANICS and mechanic["minQuantity"] == 1:
             unit = deals.effective_unit_price(mechanic, regular, now)
@@ -1122,10 +1165,31 @@ def _promotion_products(promotion: dict[str, Any]) -> list[dict[str, Any]]:
     return products
 
 
+class BonusIncomplete(RuntimeError):
+    """AH gaf de bonus, maar zonder de gegevens van de producten: alleen het id en de prijs, de naam, het merk, de maat en de foto zijn
+    leeg. Zo antwoordde de GraphQL van AH elke nacht rond 05:00 (de auditlog van 14 t/m 24 november 2026), en overdag weer volledig.
+    Geen lege bonus dus, maar een bonus die nog niet klaar is: later opnieuw vragen helpt (`offers_schedule.retry_if_due`)."""
+
+
+# Vanaf welk deel van de bonusproducten zonder naam de bonus als onvolledig telt. Een enkel product zonder naam laten we weg, zoals
+# voorheen. Zonder de meeste namen is de lijst onbruikbaar.
+INCOMPLETE_SHARE = 0.5
+
+
+def _untitled(promotion: dict[str, Any]) -> tuple[int, int]:
+    """Hoeveel producten van een actie een id hebben, en hoeveel daarvan geen naam."""
+    items: list[dict[str, Any]] = [item for item in promotion.get("products") or [] if isinstance(item, dict) and item.get("id")]
+    return len(items), sum(1 for item in items if not str(item.get("title") or "").strip())
+
+
 async def get_bonus_promotions(today: date | None = None) -> list[dict[str, Any]]:
     """De bonus van alle bonusperiodes die AH kent, als producten met hun looptijd. Een product kan in twee periodes staan
-    (deze week en volgende week, elk met een eigen actie); dan komt het twee keer terug. Werkt zonder AH-login."""
-    data = await _anonymous(lambda token: _graphql(token, BONUS_PROMOTIONS_QUERY, {}, "AH bonus ophalen"))
+    (deze week en volgende week, elk met een eigen actie); dan komt het twee keer terug. Werkt zonder AH-login.
+
+    Mist de meerderheid van de producten haar naam (`INCOMPLETE_SHARE`), dan een `BonusIncomplete`, ook als AH er GraphQL-fouten bij
+    geeft: een product zonder naam kan AH als fout melden, en dan mag de bonus net zo min door de zoekopdrachten worden vervangen. Andere
+    GraphQL-fouten geven een RuntimeError, zoals `_graphql`."""
+    data, errors = await _anonymous(lambda token: _graphql_partial(token, BONUS_PROMOTIONS_QUERY, {}, "AH bonus ophalen"))
     periods = [
         (deals.parse_date(period.get("startDate")), deals.parse_date(period.get("endDate")))
         for period in data.get("bonusPeriods") or []
@@ -1134,6 +1198,7 @@ async def get_bonus_promotions(today: date | None = None) -> list[dict[str, Any]
     periods = [(start, end) for start, end in periods if start and end]
     today = today or date.today()
     found: dict[tuple[str, Any, Any], dict[str, Any]] = {}
+    listed, untitled = 0, 0
     for promotion in data.get("bonusPromotions") or []:
         if not isinstance(promotion, dict) or promotion.get("promotionType") not in BONUS_PROMOTION_TYPES:
             continue
@@ -1143,8 +1208,19 @@ async def get_bonus_promotions(today: date | None = None) -> list[dict[str, Any]
         # Alleen acties in een bonusperiode die AH zelf noemt; zonder periodes houden we alles.
         if periods and not any(deals.in_week(start, end, first, last) for first, last in periods):
             continue
+        counted: tuple[int, int] = _untitled(promotion)
+        listed, untitled = listed + counted[0], untitled + counted[1]
         for product in _promotion_products(promotion):
             found.setdefault((product["id"], product["validFrom"], product["validUntil"]), product)
+    if listed and untitled > listed * INCOMPLETE_SHARE:
+        raise BonusIncomplete(
+            tr(
+                f"AH gaf de bonus zonder productgegevens: {untitled} van de {listed} producten hebben geen naam",
+                f"AH returned the bonus without product details: {untitled} of the {listed} products have no name",
+            )
+        )
+    if errors:
+        raise RuntimeError(f"AH bonus ophalen mislukt: {errors[0].get('message', 'GraphQL error')}")
     return list(found.values())
 
 
@@ -1263,14 +1339,22 @@ async def _bonus_from_search(term: str, token: str) -> list[dict[str, Any]]:
     return [product for product in products if product]
 
 
+@connector_status.observe("ah", "offers")
 async def get_bonus_products() -> list[dict[str, Any]]:
     """De aanbiedingen (AH Bonus): eerst de bonus per bonusperiode (GraphQL, deze en volgende week), anders de bonuspagina,
-    anders zoekopdrachten met de bonusvlag. Werkt zonder AH-login."""
+    anders zoekopdrachten met de bonusvlag. Werkt zonder AH-login.
+
+    Een `BonusIncomplete` gaat door naar de aanroeper: AH heeft de bonus, alleen nog zonder productgegevens. De zoekopdrachten vinden
+    alleen etenswaren, een stuk of 480 van de ruim 3000 producten, en zouden de volledige lijst van de vorige keer vervangen. Waarom de
+    GraphQL mislukte staat in de log zodra de terugval iets vond."""
     errors: list[str] = []
     try:
         promotions = await get_bonus_promotions()
         if promotions:
             return promotions
+        errors.append("AH bonus ophalen gaf geen producten")
+    except BonusIncomplete:
+        raise
     except Exception as exc:  # noqa: BLE001 - onofficiële route; val terug op de bonuspagina en zoeken
         errors.append(str(exc)[:200])
     token = await get_token()
@@ -1301,6 +1385,7 @@ async def get_bonus_products() -> list[dict[str, Any]]:
                 found.setdefault(product["id"], product)
     if not found and errors:
         raise RuntimeError(errors[0])
+    log.warning("AH-bonus uit de terugval (%d producten, alleen een deel): %s", len(found), "; ".join(errors))
     return list(found.values())
 
 
@@ -1445,6 +1530,7 @@ async def _bonus_box_week(token: str, start: str, end: str, week: int | None) ->
     return bonus_box_in(data, start, end)
 
 
+@connector_status.observe("ah", "personal", authenticated=True, auth_errors=(TokenRejected,))
 async def get_bonus_box(today: date | None = None) -> list[dict[str, Any]]:
     """Je Bonus Box: de persoonlijke bonus van deze week en (vanaf vrijdag) volgende week, als producten met hun looptijd en `activated`.
     Vraagt de AH-koppeling: zonder koppeling een LookupError. Weigert AH het token, dan één keer opnieuw met een vers token."""
@@ -1490,7 +1576,10 @@ async def _graphql_partial(token: str, query: str, variables: dict[str, Any], wh
         message = f"{what} mislukt ({response.status_code}): {response.text[:200]}"
         _reject_if_token(response.status_code, _body(response), token, message)
         raise AhHttpError(message, response.status_code)  # met de status, zodat een aanroeper bij 403/429 kan stoppen
-    body = response.json()
+    try:
+        body = response.json()
+    except ValueError as exc:
+        raise RuntimeError(tr("AH gaf een antwoord in een onbekend formaat", "AH returned an answer in an unknown format")) from exc
     if not isinstance(body, dict):
         raise RuntimeError(f"{what} mislukt: onverwacht antwoord")
     errors = [error if isinstance(error, dict) else {"message": str(error)} for error in body.get("errors") or []]
@@ -1498,6 +1587,7 @@ async def _graphql_partial(token: str, query: str, variables: dict[str, Any], wh
     return (data if isinstance(data, dict) else {}), errors
 
 
+@connector_status.observe("ah", "account", authenticated=True, auth_errors=(TokenRejected,))
 async def _graphql(token: str, query: str, variables: dict[str, Any], what: str) -> dict[str, Any]:
     data, errors = await _graphql_partial(token, query, variables, what)
     if errors:
@@ -1531,6 +1621,7 @@ async def _get_favorite_lists_rest(token: str, product_id: int) -> list[dict[str
     ]
 
 
+@connector_status.observe("ah", "lists", authenticated=True, auth_errors=(TokenRejected,))
 async def get_favorite_lists(product_id: int = 1) -> list[dict[str, Any]]:
     token = await get_user_token()
     try:
@@ -1658,6 +1749,7 @@ async def _fetch_recipe_details(token: str, recipe_ids: list[int]) -> list[dict[
     return [normalized for rid in recipe_ids if (normalized := _normalize_recipe(rid))]
 
 
+@connector_status.observe("ah", "account", authenticated=True, auth_errors=(TokenRejected,))
 async def _graphql_variants(token: str, queries: tuple[str, ...], variables: dict[str, Any], what: str) -> dict[str, Any]:
     """Probeer query-varianten achter elkaar; de fouten van alle varianten staan in de melding."""
     errors: list[str] = []
@@ -1823,6 +1915,7 @@ async def _get_saved_recipes_api(page: int, size: int) -> dict[str, Any]:
     raise RuntimeError("; ".join(errors))
 
 
+@connector_status.observe("ah", "recipes", authenticated=True, auth_errors=(TokenRejected,))
 async def get_saved_recipes(page: int = 0, size: int = 50) -> dict[str, Any]:
     """Bewaarde recepten uit de receptencollectie van het AH-account (GraphQL)."""
     if not await configured_refresh_token():
@@ -1835,6 +1928,7 @@ async def get_saved_recipes(page: int = 0, size: int = 50) -> dict[str, Any]:
     return await _get_saved_recipes_api(page, size)
 
 
+@connector_status.observe("ah", "recipes", authenticated=True, auth_errors=(TokenRejected,))
 async def get_saved_recipe_groups() -> list[dict[str, Any]]:
     """De receptgroepen van het AH-account met hun receptnummers: `[{id, name, isDefault, recipeIds}]`."""
     if not await configured_refresh_token():
@@ -1948,6 +2042,7 @@ async def _planner_images(token: str, days: list[dict[str, Any]]) -> None:
             item["url"] = summary["url"]  # de link met de naam erin, als de planner geen slug gaf
 
 
+@connector_status.observe("ah", "planner", authenticated=True, auth_errors=(TokenRejected,))
 async def get_week_planner() -> dict[str, Any]:
     """De weekplanner van de AH-app: `{days: [{date, items}], incomplete}`, de dagen zoals AH ze geeft (vanaf vandaag).
 
@@ -1991,6 +2086,7 @@ async def get_week_planner() -> dict[str, Any]:
         return await fetch(await get_user_token())
 
 
+@connector_status.observe("ah", "basket", authenticated=True, auth_errors=(TokenRejected,))
 async def add_to_shopping_list(items: list[dict[str, Any]]) -> None:
     token = await get_user_token()
     # AH weigt hetzelfde product twee keer in één verzoek met een 409 ("Grocery items cannot be
@@ -2074,6 +2170,7 @@ def _text(value: Any) -> str:
     return " ".join(str(value or "").split())
 
 
+@connector_status.observe("ah", "account", authenticated=True, auth_errors=(TokenRejected,))
 async def _get_json(path: str, params: dict[str, Any] | None = None) -> Any:
     return await _request_json(
         "GET",

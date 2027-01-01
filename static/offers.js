@@ -728,7 +728,9 @@ async function addOfferToCart(button) {
       }),
     });
     if (!data.added) throw new Error(t("offers.cart.failed", { store: storeDisplayName(store) }));
-    toast(tn("offers.cart.added", quantity, { title: offer.title, store: storeDisplayName(store) }));
+    const added = tn("offers.cart.added", quantity, { title: offer.title, store: storeDisplayName(store) });
+    const amend = store === "jumbo" ? jumboAmendNote(data.cart?.amendOrderId) : ""; // in een open Jumbo-bestelling (#367)
+    toast(amend ? `${added} ${amend}` : added);
   } catch (error) {
     toast(error.message, "error");
   } finally {
@@ -749,9 +751,9 @@ function offerTitleLink(offer) {
 
 // Het winkelicoon: de aanbieding bij de winkel zelf, in een nieuw tabblad. Zonder adres van de winkel geen icoon.
 function offerStoreLink(offer) {
-  if (!offer.url) return "";
+  if (!safeUrl(offer.url)) return "";
   const label = escapeHtml(t("offers.history.open", { store: storeDisplayName(offersState.store) }));
-  return `<a class="icon-button offer-card__store" href="${escapeHtml(offer.url)}" target="_blank" rel="noopener noreferrer" title="${label}" aria-label="${label}">${mdiIcon(MDI_STORE)}</a>`;
+  return `<a class="icon-button offer-card__store" href="${escapeHtml(safeUrl(offer.url))}" target="_blank" rel="noopener noreferrer" title="${label}" aria-label="${label}">${mdiIcon(MDI_STORE)}</a>`;
 }
 
 // Prijs volgen (watched.js): de app bewaart dan elke nacht de gewone prijs, de maat, de verpakking en de afbeelding, ook als de
@@ -1508,7 +1510,7 @@ function offerRecipeCard(recipe, index) {
       <ul class="offer-matches">${matched}</ul>
       ${missing}
       ${saving}
-      ${recipe.url ? `<div class="recipe-card__actions"><a class="button button--secondary" href="${escapeHtml(recipe.url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(t("rsearch.open"))}</a></div>` : ""}
+      ${safeUrl(recipe.url) ? `<div class="recipe-card__actions"><a class="button button--secondary" href="${escapeHtml(safeUrl(recipe.url))}" target="_blank" rel="noopener noreferrer">${escapeHtml(t("rsearch.open"))}</a></div>` : ""}
     </article>`;
 }
 
@@ -1530,10 +1532,11 @@ function openOfferProduct(recipe, item) {
   else image.removeAttribute("src");
   $("#offer-product-match").textContent = t("offers.product.match", { ingredient: item.ingredient, recipe: recipe.title });
   const open = $("#offer-product-open");
-  open.hidden = !offer.url;
+  const offerUrl = safeUrl(offer.url);
+  open.hidden = !offerUrl;
   open.textContent = t("offers.product.store", { store: storeDisplayName(offersState.store) });
-  open.dataset.url = offer.url || "";
-  $("#offer-product-nopage").hidden = Boolean(offer.url);
+  open.dataset.url = offerUrl;
+  $("#offer-product-nopage").hidden = Boolean(offerUrl);
   $("#offer-product-dialog").showModal();
 }
 
@@ -1925,7 +1928,10 @@ function renderOffersSync() {
   ).join("");
   const lines = [];
   if (status.enabled) {
-    lines.push(t("offers.sync.schedule", { hour: String(status.hour).padStart(2, "0"), next: formatSyncTime(status.nextRun) }));
+    // Elke dag een ander tijdstip in het venster (offers_schedule.window), of precies op het begin als er geen spreiding is.
+    const span = status.window || {};
+    const key = span.from === span.until ? "offers.sync.schedule_at" : "offers.sync.schedule";
+    lines.push(t(key, { from: span.from || "", until: span.until || "", next: formatSyncTime(status.nextRun) }));
   } else {
     lines.push(t("offers.sync.off"));
   }

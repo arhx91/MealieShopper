@@ -5,6 +5,7 @@ kan door de echte routes (`/api/offers`, `/api/prices/history`, `/healthz`) en d
 nieuwe versie die het gedrag terugdraait hier rood wordt. Een nieuwe melding krijgt hier een nieuwe test.
 """
 
+import gc
 import gzip
 import inspect
 import io
@@ -16,9 +17,10 @@ import sqlite3
 import subprocess
 import tempfile
 import unittest
+import weakref
 import zipfile
 from contextlib import closing
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, ClassVar
 from unittest import mock
@@ -28,16 +30,26 @@ import jsonschema
 import jwt
 import test_ah_orders  # als module: de opzet van het AH-mandje
 import test_ah_price_index  # idem: de opzet van de ronde langs de prijsindex
+import test_boot_js  # echte functies uit app.js in Node
+import test_cook_step_links  # als module: een recept in Mealie en zijn opzet
+import test_hardening_deploy  # idem: het startpunt van de container en de opzet met inloggen
 import test_history_chart_js  # als module, voor de Node-opbouw van offers_history.js
 import test_history_stores_js  # als module: anders draait pytest die tests hier nog een keer
+import test_jumbo  # idem: de opzet van de Jumbo-login
 import test_loose_names  # idem: de opzet van de losse aankoopnamen
+import test_marleyspoon  # idem: de receptpagina van Marley Spoon
 import test_offers  # idem: de opzet van de receptvoorstellen
 import test_offers_scan_js  # idem: de Node-opbouw van offers.js
+import test_offers_stores  # idem: de pagina's met producttegels van Picnic
 import test_order_views  # idem: de Node-opbouw van order_views.js en de gedeelde keuzelijst
+import test_picnic  # idem: de opzet van de Picnic-login
 import test_price_archive
 import test_price_import  # idem
+import test_recipe_nutrition  # idem: de opzet van de receptencache
+import test_recipe_view  # idem: de Node-opbouw van recipe_view.js
 import test_shared_links  # idem: de gedeelde lijst en zijn opzet
-from helpers import AppClient, AppTestCase, ReadResponse, db, returned, run, sent_json, served  # helpers zet ook het pad naar de app
+import test_users  # idem: de passkey van een telefoon en de opzet met gebruikers
+from helpers import SAFE_URL_JS, AppClient, AppTestCase, ReadResponse, db, returned, run, sent_json, served  # helpers zet ook het pad naar de app
 from test_auth_password import PASSWORD, AuthPasswordTestCase
 from test_prices import PricesCase, offer
 
@@ -47,14 +59,19 @@ from mealieshopper import (
     ah_price_index,
     assets,
     auth,
+    backup,
     deals,
     image_cache,
+    jumbo,
     line_offers,
     loose_names,
+    marleyspoon,
     offer_categories,
     offer_ranking,
     offers,
     offers_schedule,
+    picnic,
+    picnic_explore,
     price_archive,
     price_archive_tidy,
     price_import,
@@ -62,9 +79,112 @@ from mealieshopper import (
     product_links,
 )
 from mealieshopper.app import create_app
+from mealieshopper.forwarded import ForwardedHeaders
 
 ROOT: Path = Path(__file__).resolve().parents[1]
 TODAY: str = date.today().isoformat()
+
+
+class TestHeapIsolationTest(unittest.TestCase):
+    """2026-12-05: promotie-PR #358 faalt door GC van eerdere testapps tijdens een volgende aanvraag."""
+
+    def test_finished_test_cycles_are_collected_without_disabling_gc(self):
+        from conftest import collect_finished_test_cycles
+
+        class Cycle:
+            def __init__(self):
+                self.self_reference = self
+
+        enabled = gc.isenabled()
+        gc.disable()
+        try:
+            previous = Cycle()
+            previous_ref = weakref.ref(previous)
+            current = Cycle()
+            current_ref = weakref.ref(current)
+            del previous
+            self.assertIsNotNone(previous_ref())
+            if enabled:
+                gc.enable()
+            collect_finished_test_cycles.__wrapped__()
+            self.assertIsNone(previous_ref())
+            self.assertIs(current_ref(), current)
+            self.assertEqual(gc.isenabled(), enabled)
+        finally:
+            if enabled:
+                gc.enable()
+            else:
+                gc.disable()
+
+
+@unittest.skipUnless(shutil.which("node"), "Node is niet geinstalleerd")
+class OidcLoginButtonTest(unittest.TestCase):
+    """2026-12-05: eigen OIDC-knopnaam en duidelijke afstand onder Inloggen/Passkey."""
+
+    def test_2026_12_05_oidc_block_preserves_names_and_local_login(self):
+        script = r"""
+const nodes = {};
+const $ = selector => nodes[selector] ||= {hidden: false, textContent: "", disabled: false};
+const state = {auth: {enabled: true, methods: {password: true, passkey: true, oidc: true}, oidc: {providerName: ""}}};
+let language = "nl";
+const dictionaries = {};
+const I18N = {add: (lang, values) => dictionaries[lang] = values};
+const t = (key, vars = {}) => (dictionaries[language][key] || key).replace(/\{(\w+)\}/g, (_, name) => vars[name] ?? "");
+function webauthnUnavailableReason() { return ""; }
+function syncAppInert() {}
+"""
+        for language in ("nl", "en"):
+            path = json.dumps(str(ROOT / "static" / "i18n" / f"{language}.js"))
+            script += f"eval(require('fs').readFileSync({path}, 'utf8'));\n"
+        script += test_boot_js.function_source(test_boot_js.APP_JS, "renderAuthState")
+        script += """
+const results = [];
+for (language of ["nl", "en"]) {
+  for (const providerName of ["Authentik", "<img src=x onerror=alert(1)>", ""]) {
+    state.auth.oidc.providerName = providerName;
+    renderAuthState();
+    results.push($("#login-oidc").textContent);
+  }
+}
+state.auth.methods.oidc = false;
+renderAuthState();
+results.push([$("#login-oidc-box").hidden, $("#login-form").hidden, $("#login-passkey-box").hidden]);
+state.auth.methods.oidc = true;
+state.loginTicket = "mfa-ticket";
+renderAuthState();
+results.push([$("#login-oidc-box").hidden, $("#login-form").hidden, $("#login-passkey-box").hidden, $("#mfa-form").hidden]);
+state.loginTicket = "";
+state.auth.methods.passkey = false;
+renderAuthState();
+results.push([$("#login-oidc-box").hidden, $("#login-form").hidden, $("#login-passkey-box").hidden, $("#login-or").hidden]);
+state.auth.methods.password = false;
+renderAuthState();
+results.push([$("#login-oidc-box").hidden, $("#login-or").hidden]);
+console.log(JSON.stringify(results));
+"""
+        results = test_boot_js.run_node(self, script)
+        self.assertEqual(
+            results,
+            [
+                "Inloggen via Authentik",
+                "Inloggen via <img src=x onerror=alert(1)>",
+                "Inloggen via OIDC",
+                "Sign in with Authentik",
+                "Sign in with <img src=x onerror=alert(1)>",
+                "Sign in with OIDC",
+                [True, False, False],
+                [True, True, True, False],
+                [False, False, True, True],
+                [False, True],
+            ],
+        )
+        template = (ROOT / "templates" / "index.html").read_text(encoding="utf-8")
+        self.assertRegex(
+            template,
+            r'<div class="auth-form" id="login-oidc-box" hidden>\s*'
+            r'<a class="button button--secondary" id="login-oidc" href="/api/auth/oidc/start">OIDC</a>\s*</div>',
+        )
+        self.assertLess(template.index('id="login-passkey-box"'), template.index('id="login-oidc-box"'))
 
 
 def days(n: int) -> str:
@@ -598,6 +718,8 @@ class JsonBodyTest(AppTestCase):
         "/api/price-archive/uploads/<token>": 404,
         "/api/price-archive/uploads/<token>/stage": 404,
         "/api/auth/logout": 200,  # leest alleen de cookie (om de sessie in te trekken), geen body
+        "/api/auth/oidc/link": 403,  # vereist eerst een echte gebruikerssessie en de OIDC-actieheader
+        "/api/server-settings/oidc": 403,  # blijft eigenaar-only, ook als algemene authenticatie uit staat
         "/api/price-archive/export": 200,  # leest alleen queryparameters
         "/api/picnic/explore": 200,  # leest alleen queryparameters
         "/mcp": 404,  # JSON-RPC, en zonder OAuth-instelling niet beschikbaar
@@ -885,7 +1007,7 @@ console.log(JSON.stringify({{ popup: offerPopupHtml(...args, {{ preview: true }}
         for marker in ("data-popup-pack", "offer-popup__foot", 'data-links="true"', 'data-buttons="true"'):
             self.assertIn(marker, html["dialog"], marker)
         source = (ROOT / "static" / "offers_history.js").read_text(encoding="utf-8")
-        self.assertIn("const link = links && product.url", source)
+        self.assertIn("const link = links && safeUrl(product.url)", source)
         self.assertIn("const buttons = withButtons && range.options.length", source)
 
     @unittest.skipUnless(shutil.which("node"), "Node is not installed")
@@ -2492,7 +2614,7 @@ class WatchedSizeWithoutPackagingTest(unittest.TestCase):
         root = Path(__file__).resolve().parent.parent
         script = (root / "static" / "watched.js").read_text(encoding="utf-8")
         element = "{ addEventListener() {}, innerHTML: '', value: '', clientWidth: 600 }"
-        prelude = f"""
+        prelude = f"""{SAFE_URL_JS}
 const el = () => ({element});
 const $ = () => el();
 const document = {{ querySelector: () => el() }};
@@ -2535,3 +2657,958 @@ console.log(JSON.stringify([watchedDetailHtml({json.dumps(product)}, 600), watch
         self.assertIn("<div>watched.stat.size=750 g</div>", unknown)
         self.assertNotIn("watched.pack.unknown", unknown)
         self.assertIn("<div>watched.stat.packaging=750 g · watched.pack.bag</div>", known)
+
+
+async def test_2026_11_17_offers_after_a_catalogue_write_reindex_only_the_touched_product(data_dir: Path, monkeypatch: Any) -> None:
+    """Melding (2026-11-17): "Aanbiedingen vers geopend nog steeds traag: na een schrijfactie in de catalogus rekende /api/offers
+    seconden".
+
+    Elke schrijfactie in een tabel van de catalogus maakte het hele voorbereide leesmodel ongeldig, ook een prijs van een product
+    dat niet in de aanbieding is en een eigen koppeling van de nachtelijke run (`loose_names`). Tot de volgende start of nacht nam
+    elke aanvraag dan de trage weg: de folderregels met een Python-functie over alle folderproducten van `offer_history`
+    (`ms_folder_candidate`) en het opnieuw koppelen van alle bonregels met een scan over alle namen. In productie 6,3 s. Nu zet een
+    trigger alleen het geraakte product klaar (`shared_price_dirty`), en werkt de aanvraag alleen dat product bij."""
+    from mealieshopper import shared_price_overlay, shared_price_readmodel, telemetry
+
+    monkeypatch.setenv("MEALIESHOPPER_SHARED_PRICES", "true")
+    monkeypatch.setenv("MEALIESHOPPER_TELEMETRY", "true")
+    monkeypatch.setenv("PASSKEY_AUTH_ENABLED", "false")
+    today: str = prices._now()[:10]
+    async with ah_orders._connect():
+        pass
+    async with price_import._connect():
+        pass
+    async with prices._connect() as conn:
+        await conn.executemany(
+            "INSERT INTO price_observations(store,product_id,day,source,title,brand,unit_size,price,seen_at) VALUES('ah',?,?,'search',?,'AH',?,?,?)",
+            [
+                ("1", today, "AH Halfvolle melk", "1 l", 1.29, today + "T08:00:00+00:00"),
+                ("2", today, "AH Basmati rijst", "1 kg", 2.49, today + "T08:00:00+00:00"),
+            ],
+        )
+        await conn.execute(
+            "INSERT INTO offers(store,product_id,position,title,brand,unit_size,price) VALUES('ah','1',0,'AH Halfvolle melk','AH','1 l',0.99)"
+        )
+        await conn.execute(
+            "INSERT INTO offer_history(store,product_id,title,first_seen,last_seen) VALUES('ah','folder:1','Alle AH Halfvolle melk',?,?)",
+            (today + "T05:00:00+00:00", today + "T05:00:00+00:00"),
+        )
+        await conn.execute("INSERT INTO ah_receipts(receipt_id,date_time,first_seen,details_synced) VALUES('r1',?,?,1)", (today + "T10:00:00", today))
+        await conn.execute(
+            "INSERT INTO ah_receipt_items(receipt_id,position,product_id,name,quantity,price) VALUES('r1',0,NULL,'AH HALFVOLLE MELK',1,1.29)"
+        )
+        await conn.commit()
+    await shared_price_overlay.prepare("ah")
+    # De schrijfacties: een eigen koppeling die bij geen bonregel hoort (zoals de meting) en een prijs van een product buiten de aanbiedingen.
+    async with prices._connect() as conn:
+        await conn.execute(
+            "INSERT INTO product_links(store,kind,key,product_id,title,brand,unit_size,image,source_name,created_at,origin) "
+            "VALUES('ah','name','zz-probe','999999999','probe','','','','probe',?,'exact')",
+            (today,),
+        )
+        await conn.execute("DELETE FROM product_links WHERE key='zz-probe'")
+        await conn.execute(
+            "INSERT INTO price_observations(store,product_id,day,source,title,brand,unit_size,price,seen_at) "
+            "VALUES('ah','2',?,'ahprijsindex','AH Basmati rijst','AH','1 kg',2.39,?)",
+            (prices._days_ago(today, 7), today + "T09:00:00+00:00"),
+        )
+        await conn.commit()
+
+    indexed: list[list[str]] = []
+    original_index: Any = shared_price_readmodel.index_batch
+
+    async def index_batch(conn: Any, snapshot: Any, store: str, day: str, ids: list[str]) -> None:
+        indexed.append(list(ids))
+        await original_index(conn, snapshot, store, day, ids)
+
+    queries: list[str] = []
+    original_query: Any = telemetry.Recording.add_query
+
+    def add_query(self: Any, seconds: float, label: str) -> None:
+        queries.append(label)
+        original_query(self, seconds, label)
+
+    monkeypatch.setattr(shared_price_readmodel, "index_batch", index_batch)
+    monkeypatch.setattr(telemetry.Recording, "add_query", add_query)
+    app: Any = create_app()
+    async with app.test_app() as running:
+        response: Any = await running.test_client().get("/api/offers?store=ah")
+        assert response.status_code == 200
+        body: dict[str, Any] = await response.get_json()
+    assert body["offers"][0]["verdict"]["regular"]["price"] == 1.29
+    assert indexed == [["2"]], indexed
+    assert queries, "de telemetrie mat geen enkele query"
+    assert not [sql for sql in queries if "ms_folder_candidate" in sql], "folderregels zonder leesmodel"
+    assert not [sql for sql in queries if "WITH names AS MATERIALIZED" in sql], "alle bonregels opnieuw gekoppeld"
+
+
+class JumboLoginWithoutConsoleCodeTest(test_jumbo.TempDataDirTest):
+    def test_2026_11_24_the_resume_address_from_firefox_is_explained_instead_of_failing_twice(self) -> None:
+        # Melding #347: "Krijg een foutmelding bij koppeling met Jumbo, waarin geen callback code in developer mode te zien is. In de console
+        # staat Prevented navigation to https://auth.jumbo.com/authorize/resume?state=... due to an unknown protocol. Als ik die auth state
+        # opgeef als link krijg ik 'jumbo fout' en als ik https:// weglaat krijg ik 'This code belongs to a different login attempt'."
+        # De console toont hier het tussenadres (/authorize/resume), niet de doorverwijzing naar jumbo://; de code staat dan alleen in de
+        # Location-header van het antwoord op dat verzoek (tabblad Netwerk). De koppeling zegt dat nu, in plaats van "Jumbo fout" (geen
+        # lopende login: een RuntimeError die de route als 424 meldde) of "een andere inlogpoging" (het state= is van Auth0, niet van ons).
+        resume = "https://auth.jumbo.com/authorize/resume?state=123eenlangestring456"
+        with self.assertRaises(jumbo.JumboAuthError) as raised:  # geen lopende login: de tekst van onszelf, geen "Jumbo fout"
+            run(jumbo.link_account("jumbo://callbacks/login?code=abc"))
+        self.assertIn("lopende Jumbo-login", str(raised.exception))
+        for login in (False, True):
+            if login:
+                run(jumbo.start_login())
+            for pasted in (resume, resume.removeprefix("https://")):
+                with self.subTest(login=login, pasted=pasted), self.assertRaises(jumbo.JumboAuthError) as raised:
+                    run(jumbo.link_account(pasted))
+                self.assertIn("Location: jumbo://callbacks/login?code=", str(raised.exception))
+                self.assertNotIn("andere inlogpoging", str(raised.exception))
+
+
+# 2026-11-24: een product dat AH deze week in de bonus had, stond niet bij de aanbiedingen. Om 05:00, bij de nachtelijke run, gaf
+# de GraphQL van AH de bonus zonder productgegevens: titel, merk, maat en foto waren null (de auditlog, elke nacht sinds 14 november).
+# De app las dat als een lege bonus en viel zonder melding terug op dertig zoekopdrachten naar etenswaren. Die vervingen de volledige
+# lijst van ruim 3100 producten door een stuk of 480, zonder huishouden en drogisterij.
+class BonusWithoutProductDetailsTest(test_offers.TempDataDirTest):
+    START: ClassVar[str] = "2026-11-23"
+    END: ClassVar[str] = "2026-11-29"
+
+    def setUp(self) -> None:
+        super().setUp()
+
+        class BonusDay(date):
+            @classmethod
+            def today(cls) -> date:
+                return cls(2026, 11, 24)
+
+        # CI-melding 2026-12-05: alleen AH gebruikte de testdatum; het datumfilter las de bonus als verlopen.
+        for module in (ah, offers, deals):
+            patcher = mock.patch.object(module, "date", BonusDay)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def feed(self, titled: bool) -> dict[str, Any]:
+        product: dict[str, Any] = test_offers._gql_product(500001, "AH Keukenpapier", 3.99)
+        if not titled:  # zoals AH hem om 05:00 gaf: alleen het id en de prijs
+            product = {**product, "title": None, "brand": None, "salesUnitSize": None, "imagePack": None}
+        promotion: dict[str, Any] = test_offers._promotion("900001", "1 stuk 50%", self.START, self.END, [product], category="Huishouden")
+        return {"bonusPeriods": [{"startDate": self.START, "endDate": self.END, "weekNumber": 48}], "bonusPromotions": [promotion]}
+
+    def sync_all(self, titled: bool) -> tuple[dict[str, Any], mock.MagicMock]:
+        food: list[dict[str, Any]] = [{"id": "1", "title": "Kipfilet", "price": 3.0}]
+        with (
+            mock.patch.object(offers, "linked", side_effect=lambda store: store == "ah"),
+            mock.patch.object(ah, "get_token", return_value="t"),
+            mock.patch.object(ah, "_graphql_partial", side_effect=lambda *args: (self.feed(titled), [])),
+            mock.patch.object(ah, "_request_json", side_effect=ah.AhHttpError("404: Failed dependency", 404)),
+            mock.patch.object(ah, "_bonus_from_search", return_value=food) as search,
+        ):
+            result: dict[str, Any] = run(offers.sync_all())
+        return result, search
+
+    def titles(self) -> list[str]:
+        return [offer["title"] for offer in run(offers.load("ah"))["offers"]]
+
+    def test_2026_11_24_a_bonus_without_product_details_keeps_the_full_list(self) -> None:
+        self.sync_all(titled=True)
+        self.assertEqual(self.titles(), ["AH Keukenpapier"])
+        with self.assertLogs(offers.log, "WARNING") as logs:
+            result, search = self.sync_all(titled=False)
+        self.assertTrue(result["stores"]["ah"]["retry"], "later opnieuw proberen")
+        self.assertIn("zonder productgegevens", result["stores"]["ah"]["error"])
+        search.assert_not_called()  # de zoekopdrachten zouden de volledige lijst vervangen door een deel
+        self.assertEqual(self.titles(), ["AH Keukenpapier"], "de bewaarde lijst blijft staan")
+        self.assertIn("zonder productgegevens", "\n".join(logs.output), "de fout staat in de log")
+
+    def test_2026_11_24_the_nightly_run_tries_ah_again_later_in_the_morning(self) -> None:
+        nightly: datetime = datetime(2026, 11, 24, 5, 0, tzinfo=timezone.utc)
+        result, _ = self.sync_all(titled=False)
+        run(offers_schedule._record("scheduled", result, nightly))
+        jitter = mock.patch.object(offers_schedule, "RETRY_JITTER_MINUTES", 0)  # precies een uur, de spreiding: RandomTimeTest
+        jitter.start()
+        self.addCleanup(jitter.stop)
+        with mock.patch.object(offers, "sync_all", side_effect=AssertionError("alleen de winkel die het opnieuw moet proberen")):
+            self.assertFalse(run(offers_schedule.retry_if_due(nightly + timedelta(minutes=15))), "pas na een uur")
+            with mock.patch.object(offers, "sync", side_effect=ah.BonusIncomplete("nog steeds zonder productgegevens")):
+                self.assertTrue(run(offers_schedule.retry_if_due(nightly + timedelta(hours=1))))
+            self.assertFalse(run(offers_schedule.retry_if_due(nightly + timedelta(hours=1, minutes=15))), "een keer per uur")
+            with (
+                mock.patch.object(ah, "get_token", return_value="t"),
+                mock.patch.object(ah, "_graphql_partial", side_effect=lambda *args: (self.feed(True), [])),
+                mock.patch.object(prices, "warm_catalogues", return_value=None) as catalogues,
+            ):
+                self.assertTrue(run(offers_schedule.retry_if_due(nightly + timedelta(hours=3))), "om 08:00 is AH er weer")
+            catalogues.assert_called_once()
+            self.assertFalse(run(offers_schedule.retry_if_due(nightly + timedelta(hours=4))), "gelukt: niets meer te doen")
+        status: dict[str, Any] = run(offers_schedule.status(nightly + timedelta(hours=4)))
+        self.assertEqual(status["lastResult"]["stores"]["ah"]["count"], 1)
+        self.assertNotIn("retry", status["lastResult"]["stores"]["ah"])
+        self.assertEqual(self.titles(), ["AH Keukenpapier"])
+
+    def test_2026_11_24_the_retries_stop_six_hours_after_the_nightly_run(self) -> None:
+        nightly: datetime = datetime(2026, 11, 24, 4, 0, tzinfo=timezone.utc)
+        run(offers_schedule._record("scheduled", {"stores": {"ah": {"error": "zonder productgegevens", "retry": True}}}, nightly))
+        with mock.patch.object(offers, "sync_store", side_effect=AssertionError("na het venster geen poging meer")):
+            self.assertFalse(run(offers_schedule.retry_if_due(nightly + offers_schedule.RETRY_WINDOW)))
+        with mock.patch.object(offers, "sync_store", return_value={"error": "nog niet", "retry": True}) as sync_store:
+            self.assertTrue(run(offers_schedule.retry_if_due(nightly + offers_schedule.RETRY_WINDOW - timedelta(minutes=15))))
+        sync_store.assert_awaited_once_with("ah")
+
+
+class MarleySpoonRecipeOnTheNextSiteTest(test_marleyspoon.TempDataDirTest):
+    def test_2026_11_29_a_recipe_of_the_new_marley_spoon_site_opens_and_imports_again(self) -> None:
+        # Melding #350: "Marley Spoon gaf het recept in een onbekend formaat" bij het openen van een recept van Marley Spoon (4.31.0).
+        # De site is een Next.js-site geworden: de receptpagina heeft geen bezoekerstoken (`gon.api_token`) meer, waarmee de app het
+        # receptdetail bij de API opvroeg, maar geeft het recept zelf mee in de gegevens van de pagina (`self.__next_f`). Dat lezen we
+        # nu, met een verzoek en zonder token; een pagina in de oude vorm gaat nog via het token.
+        with served(side_effect=[test_marleyspoon.next_page(test_marleyspoon.PAGE_DETAIL)]) as ask:
+            recipe: dict[str, Any] = run(marleyspoon.get_recipe(test_marleyspoon.SLUG))
+        self.assertEqual(len(ask.calls), 1, "alleen de receptpagina, geen API")
+        self.assertEqual(recipe["ingredients"], ["150g bulgur", "peper en zout"])
+        self.assertEqual(recipe["steps"], ["Bulgur koken: Voeg de bulgur toe.\nRoer door."])
+        self.assertEqual(marleyspoon.jsonld(recipe)["totalTime"], "PT40M")
+        with served(side_effect=test_marleyspoon.detail_requests()) as ask:  # de oude vorm blijft werken
+            self.assertEqual(run(marleyspoon.get_recipe(test_marleyspoon.SLUG))["minutes"], 30)
+        self.assertEqual(len(ask.calls), 2)
+
+
+class PicnicDeviceIdTest(test_picnic.TempDataDirTest):
+    def test_2026_12_06_every_installation_sends_picnic_its_own_device_id(self) -> None:
+        # Melding #362: "Picnic koppelen geeft 403 door de vaste x-picnic-did-header, niet door het netwerk" (4.33.6). Elke installatie
+        # stuurde hetzelfde apparaat-id 598F770380CA54B6 mee, en dat weert Picnic sinds december 2026 met een kale 403-pagina, vanaf
+        # elk netwerk. Zonder dat id, of met een ander, komt de login gewoon bij Picnic aan. Nu maakt elke installatie een eigen id
+        # en houdt dat vast; de melding bij een kale 403 noemt niet meer alleen het netwerk.
+        refused: httpx.Response = test_picnic.response({"error": {"code": "AUTH_INVALID_CRED", "message": "nope"}}, status=401)
+        with served(return_value=refused) as ask:
+            for _ in range(2):
+                with self.assertRaises(picnic.PicnicAuthError):
+                    run(picnic.login("jan@example.com", "fout"))
+        sent: set[str] = {call.request.headers[picnic.DEVICE_HEADER] for call in ask.calls}
+        self.assertEqual(len(sent), 1, "elke aanvraag hetzelfde id")
+        device: str = sent.pop()
+        self.assertRegex(device, r"^[0-9A-F]{16}$", "zoals de Picnic-app het stuurt")
+        self.assertNotEqual(device, "598F770380CA54B6", "niet meer het vaste id dat Picnic weert")
+        self.assertNotIn(picnic.DEVICE_HEADER, picnic.HEADERS)
+        picnic._device_ids.clear()  # zoals na een herstart: het id komt uit de database
+        self.assertEqual(run(picnic.device_id()), device)
+        self.assertEqual(run(auth.get_setting(picnic.SETTING_DEVICE_ID)), device)
+        self.assertNotIn(picnic.SETTING_DEVICE_ID, backup.SECRET_KEYS, "hoort bij deze installatie, niet in de back-up")
+        self.assertNotIn(picnic.SETTING_DEVICE_ID, backup.PLAIN_SETTINGS)
+        with tempfile.TemporaryDirectory() as other, mock.patch.dict(os.environ, {"MEALIESHOPPER_DATA_DIR": other}):
+            run(auth.init_db())
+            self.assertNotEqual(run(picnic.device_id()), device, "een andere installatie, een ander id")
+        with served(return_value=test_picnic.blocked_page()):
+            with self.assertRaises(picnic.PicnicBlockedError) as caught:
+                run(picnic.login("jan@example.com", "goed"))
+        self.assertIn("nieuwere versie van MealieShopper", str(caught.exception))
+
+
+class PicnicRoutesReportTest(test_picnic.TempDataDirTest):
+    """Een Picnic zoals het rapport van de verkenner van 7 december 2026 het liet zien: de pagina van de acties heet `promo-page-root`,
+    en de gokken `deals-page-root`, `promotions-page-root` en `promotions-page`, `/lists` en `/my_store` geven 404."""
+
+    DEAD = ("/pages/deals-page-root", "/pages/promotions-page-root", "/pages/promotions-page", "/lists", "/my_store")
+    EXISTING = (  # pagina's die het rapport wel kon lezen, hier zonder inhoud
+        "product-details-page-root",
+        "saved-deep-dive-page-content",
+        "cookbook-page-content",
+        "meals-page-root",
+        "meals-purchase-page-root",
+    )
+    TABS: ClassVar[list[dict[str, Any]]] = [
+        {"id": "home-tab", "tab_type": "PAGE", "title": "Ontdek", "target": {"type": "PICNIC_PAGE_REFERENCE", "reference": "home_page_root"}},
+        {"id": "meals-page", "tab_type": "PAGE", "title": "Koken", "target": {"type": "PICNIC_PAGE_REFERENCE", "reference": "meals-page-root"}},
+        {"id": "legacy-cart", "tab_type": "CART", "title": "Mandje"},
+    ]
+
+    def setUp(self) -> None:
+        super().setUp()
+        run(picnic.save_auth_key("key"))
+        delay: Any = mock.patch.object(picnic, "OFFER_PAGE_DELAY", 0)
+        delay.start()
+        self.addCleanup(delay.stop)
+        self.asked: list[str] = []
+        pages: dict[str, Any] = {
+            # De startpagina verwijst met `nl.picnic-supermarkt://` naar de pagina van de acties, zoals de kop *Acties van de week >*.
+            "home_page_root": {"body": {"children": [{"target": "nl.picnic-supermarkt://store/page;id=promo-page-root"}]}},
+            "promo-page-root": test_offers_stores.page(
+                test_offers_stores.tile("s1", "Kaas", 299, 399, "2e halve prijs"), links=["promo-group-deep-dive,promo_group_id=g1"]
+            ),
+            "promo-group-deep-dive?promo_group_id=g1": test_offers_stores.page(test_offers_stores.tile("s2", "Brood", 99, 149, "1+1 gratis")),
+        }
+
+        def authed(method: str, path: str, **kwargs: Any) -> Any:
+            self.asked.append(path)
+            if path == "/bootstrap":
+                return {"tabs": self.TABS}
+            if path.startswith("/pages/search-page-results"):
+                return test_picnic.search_page(test_picnic.tile("s1", "Melk", "1 l", 129))
+            if path.startswith("/pages/"):
+                reference: str = path.split("/pages/", 1)[1]
+                if reference in pages:
+                    return pages[reference]
+                if reference.split("?")[0] in PicnicRoutesReportTest.EXISTING:
+                    return {"body": {}}
+            if path == "/deliveries/summary":
+                return []
+            if path in ("/user", "/cart") or path.startswith("/suggest"):
+                return {} if path != "/suggest?search_term=melk" else [{"id": "x", "suggestion": "melk", "type": "SEARCH_SUGGESTION"}]
+            raise RuntimeError('404: {"error": {"code": "NOT_FOUND", "message": "geheim"}}')
+
+        patcher: Any = mock.patch.object(picnic, "_authed", side_effect=authed)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_2026_12_07_the_picnic_check_no_longer_lists_routes_that_do_not_exist(self) -> None:
+        # Melding #362 (reactie van 7 december 2026): na het koppelen meldde Koppeling controleren "29 van 34 routes werken", en de
+        # eigenaar zag "31 van 36". De vijf die faalden bestaan bij Picnic niet: drie gokken voor een aanbiedingenpagina (404), en
+        # `/lists` en `/my_store` (404). De echte pagina met de acties, `promo-page-root`, stond in het rapport alleen als gevolgde
+        # verwijzing. Nu is zij de pagina voor de aanbiedingen en vraagt de app de gokken niet meer.
+        report: dict[str, Any] = run(picnic_explore.explore())
+        failed: list[str] = [probe["name"] for probe in report["probes"] if not probe["ok"]]
+        self.assertEqual(failed, [], "elke route die het rapport vraagt, werkt")
+        self.assertEqual(report["ok"], len(report["probes"]))
+        for path in self.DEAD:
+            self.assertNotIn(path, self.asked)
+        names: list[str] = [probe["name"] for probe in report["probes"]]
+        self.assertIn("aanbiedingen: GET pages/promo-page-root", names)
+        self.assertEqual(
+            names.count("aanbiedingen: GET pages/promo-page-root"), 1, "een pagina die al in de lijst staat, wordt niet nog eens gevolgd"
+        )
+        # Het rapport van 7 december liet "verwijzingen over aanbiedingen" leeg op de startpagina: de kaarten verwijzen met `nl.picnic-supermarkt://`.
+        home: dict[str, Any] = next(probe for probe in report["probes"] if probe["name"] == "aanbiedingen: GET pages/home_page_root")
+        self.assertTrue(any("promo-page-root" in link for link in home["info"]["verwijzingen over aanbiedingen"]), home["info"])
+        self.assertNotIn("geheim", json.dumps(report))
+
+    def test_2026_12_07_the_offers_start_on_the_page_of_the_promotions_and_ask_no_guessed_pages(self) -> None:
+        found: list[dict[str, Any]] = run(picnic.get_offers())
+        self.assertEqual(sorted(offer["id"] for offer in found), ["s1", "s2"], "de pagina zelf en de actie waar hij naar verwijst")
+        pages: list[str] = [path for path in self.asked if path.startswith("/pages/")]
+        self.assertEqual(pages[0], "/pages/promo-page-root", "geen gokken voor de echte pagina")
+        for path in self.DEAD:
+            self.assertNotIn(path, self.asked)
+        self.assertNotIn("/pages/home_page_root", self.asked, "de startpagina is alleen nog de laatste redding")
+
+
+class FrozenCubesIngredientTest(unittest.TestCase):
+    def test_2026_12_10_blokjes_is_a_unit_so_the_store_searches_for_the_ingredient(self) -> None:
+        # Melding #365: "Zoeken artikelen gaat soms heel erg mis" (4.33.5). De controlelijst stelde bij AH voor "2 blokjes diepvriesgember"
+        # en "2 blokjes diepvriesknoflook" allebei "Meester & Zn. Gerookte spekreepjes" voor. Mealie had de regels niet geanalyseerd en
+        # `ingredients.normalize` kende "blokjes" niet als eenheid: het ingrediënt werd "blokjes diepvriesgember", en AH zoekt bij die
+        # term alleen op "blokjes" (spek- en hamblokjes, bouillonblokjes). Nu is "blokjes" de eenheid en zoekt de winkel op het
+        # ingrediënt zelf (`shopQuery` in shopping.js neemt de naam van het ingrediënt).
+        from mealieshopper import mealie
+
+        lines: list[str] = ["2 blokjes diepvriesgember", "2 blokjes diepvriesknoflook", "1 blokje pure chocolade"]
+        body: dict[str, Any] = {
+            "name": "Wokschotel",
+            "recipeIngredient": [
+                {"quantity": 1, "unit": None, "food": None, "note": line, "display": f"1 {line}", "originalText": line} for line in lines
+            ],
+        }
+        with (
+            mock.patch.object(mealie, "_endpoint", new_callable=mock.AsyncMock, return_value=("https://m.example", "t")),
+            served(return_value=httpx.Response(200, json=body)),
+        ):
+            recipe: dict[str, Any] = run(mealie.get_recipe("wokschotel"))
+        found: list[dict[str, Any]] = recipe["recipeIngredient"]
+        self.assertEqual([line["food"]["name"] for line in found], ["diepvriesgember", "diepvriesknoflook", "pure chocolade"])
+        self.assertEqual([line["unit"]["name"] for line in found], ["blokjes", "blokjes", "blokje"])
+        self.assertEqual([line["quantity"] for line in found], [2, 2, 1])
+        self.assertEqual([line["display"] for line in found], lines, "de regel op de boodschappenlijst blijft hetzelfde")
+
+
+class JumboOpenOrderBasketTest(test_jumbo.TempDataDirTest):
+    """Melding #367 (18 december 2026): "when an order is open, 'put in my Jumbo basket' either creates a stray basket or can't touch
+    the order". Jumbo heeft naast het gewone mandje een aanpasmandje (`AMENDORDER`) voor een open bestelling die je aanpast.
+    MealieShopper stuurde altijd `ECOMMERCE`: liep er een aanpassing, dan kwamen de producten in een nieuwe bestelling en bleef de
+    open bestelling zoals hij was. Gewichtsartikelen (SKU op `KGR`) stonden met aantal 1 in het mandje, omdat Jumbo het aantal als
+    kommagetal (`10.0`) geeft."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.link()
+        jumbo._access_cache.update(token="acc", expires_at=jumbo.time.time() + 3600)
+
+    def test_2026_12_18_products_go_into_the_order_you_are_changing(self) -> None:
+        amend: dict[str, Any] = {"id": "b1", "type": "AMENDORDER", "orderId": 1234567890, "totalProductCount": 1, "lines": []}
+        answers: list[dict[str, Any]] = [
+            {"activeBasket": {"__typename": "ActiveBasketResult", "basket": amend}},
+            {"addBasketLines": {"__typename": "Basket", **amend}},
+        ]
+        with mock.patch.object(jumbo, "_graphql", side_effect=answers) as graphql:
+            result: dict[str, Any] = run(jumbo.add_to_cart([{"productId": "123KGR", "quantity": 1}]))
+        sent: dict[str, Any] = graphql.call_args.args[1]["input"]
+        self.assertEqual(sent["type"], "AMENDORDER", "niet ECOMMERCE: dat wordt een nieuwe bestelling")
+        self.assertEqual(result["amendOrderId"], "1234567890")
+
+    def test_2026_12_18_weight_products_keep_their_quantity(self) -> None:
+        basket: dict[str, Any] = {"lines": [{"sku": "123KGR", "quantity": 10.0, "details": {"title": "Gehakt", "price": {"price": 99}}}]}
+        item: dict[str, Any] = jumbo.basket_summary(basket)["items"][0]
+        self.assertEqual((item["quantity"], item["price"]), (10, 9.9), "niet 1: Jumbo geeft het aantal als 10.0")
+
+
+class MealieStructuredTimeSecondsTest(unittest.TestCase):
+    """Melding #373 (26 december 2026): Mealie v3.30+ bewaart tijden uit de tijdkiezer in `totalTimeSeconds`, `prepTimeSeconds` en
+    `performTimeSeconds` en laat `totalTime` leeg (`None`). `recipe_minutes` en `get_meal_plan_with_recipes` lazen alleen de
+    oude tekstvelden."""
+
+    def test_2026_12_26_structured_seconds_give_minutes_when_text_fields_are_null(self) -> None:
+        from mealieshopper import mealie
+
+        self.assertEqual(mealie.recipe_minutes({"totalTime": None, "totalTimeSeconds": 1800}), 30)
+        self.assertEqual(
+            mealie.recipe_minutes({"totalTime": None, "prepTimeSeconds": 600, "performTimeSeconds": 1500}),
+            35,
+        )
+        self.assertEqual(mealie.recipe_minutes({"totalTime": "45 min", "totalTimeSeconds": None}), 45)
+        self.assertIsNone(mealie.recipe_minutes({"totalTime": None, "totalTimeSeconds": 0}))
+
+
+class ChoppedVsMincedMeatDietTest(test_recipe_nutrition.NutritionCase):
+    """Melding #374 (26 december 2026): "gehakt" en "gehakte" als snijwijze (grof gehakt, gehakte peterselie, notitie "gehakt" bij
+    knoflook of paksoi) matchten op `\\bgehakt` in `_MEAT`, waardoor vegetarische recepten als `vlees` werden ingedeeld."""
+
+    def test_2026_12_26_chopped_herbs_and_vegetables_stay_vegan(self) -> None:
+        from mealieshopper import recipe_diet
+
+        chopped_lines = [
+            "10 g verse koriander, grof gehakt",
+            "2 el gehakte peterselie",
+            "handje grof gehakte walnoten",
+            "2 tl knoflook, gehakt",
+            "1 ui (gehakt)",
+            "1 el gehaktkruiden",
+        ]
+        self.assertEqual(recipe_diet.classify(chopped_lines), {"diet": "veganistisch", "proteins": []})
+
+        mealie_recipe = {
+            "recipeIngredient": [
+                {"food": {"name": "knoflook"}, "note": "gehakt", "display": "2 tl knoflook gehakt", "originalText": "2 tl knoflook gehakt"},
+                {"food": {"name": "paksoi"}, "note": "optioneel, gehakt", "display": "100 g paksoi optioneel, gehakt"},
+            ]
+        }
+        self.assertEqual(
+            recipe_diet.classify(recipe_diet.ingredient_lines(mealie_recipe)),
+            {"diet": "veganistisch", "proteins": []},
+        )
+
+    def test_2026_12_26_actual_minced_meat_and_linked_display_texts_keep_their_diet(self) -> None:
+        from mealieshopper import recipe_diet
+
+        for line in (
+            "300 g gehakt",
+            "500 g rundergehakt",
+            "half-om-half gehakt",
+            "250 g mager gehakt",
+            "gehaktballetjes",
+            "400 g gehaktmix",
+            "2 gehaktschnitzels",
+        ):
+            self.assertEqual(recipe_diet.classify([line]), {"diet": "", "proteins": ["vlees"]}, line)
+
+        half_om_half = {
+            "recipeIngredient": [
+                {"food": {"name": "half-om-half"}, "note": "gehakt", "display": "300 g half-om-half gehakt"},
+            ]
+        }
+        self.assertEqual(
+            recipe_diet.classify(recipe_diet.ingredient_lines(half_om_half)),
+            {"diet": "", "proteins": ["vlees"]},
+            "ingrediënt half-om-half met notitie gehakt blijft vlees",
+        )
+        self.assertEqual(
+            recipe_diet.classify(recipe_diet.ingredient_lines({"recipeIngredient": [{"food": {"name": "half-om-half"}, "note": "gehakt"}]})),
+            {"diet": "", "proteins": ["vlees"]},
+        )
+
+        beef_stock = {
+            "recipeIngredient": [
+                {"food": {"name": "bouillonblokje"}, "note": "", "display": "1 runderbouillonblokje", "originalText": "1 runderbouillonblokje"},
+            ]
+        }
+        self.assertEqual(
+            recipe_diet.classify(recipe_diet.ingredient_lines(beef_stock)),
+            {"diet": "", "proteins": []},
+            "display en originalText blijven meetellen bij een gekoppeld ingrediënt",
+        )
+
+        with_mince_note = {
+            "recipeIngredient": [
+                {"food": {"name": "pastasaus"}, "note": "met gehakt", "display": "1 pot pastasaus met gehakt"},
+            ]
+        }
+        self.assertEqual(
+            recipe_diet.classify(recipe_diet.ingredient_lines(with_mince_note)),
+            {"diet": "", "proteins": ["vlees"]},
+        )
+
+        veg_mince = {
+            "recipeIngredient": [
+                {"food": {"name": "gehakt"}, "note": "", "display": "300 g vegetarisch gehakt", "originalText": "300 g vegetarisch gehakt"},
+            ]
+        }
+        self.assertEqual(
+            recipe_diet.classify(recipe_diet.ingredient_lines(veg_mince)),
+            {"diet": "vegetarisch", "proteins": []},
+        )
+
+    async def test_2026_12_26_cached_recipes_recompute_derived_once_after_update(self) -> None:
+        import time
+
+        from helpers import routes
+
+        from mealieshopper import mealie, recipe_nutrition
+
+        dahl = test_recipe_nutrition.recipe(
+            1,
+            "Linzen dahl",
+            450,
+            recipeIngredient=[
+                {"food": {"name": "knoflook"}, "note": "gehakt", "display": "2 tl knoflook gehakt"},
+                {"food": {"name": "koriander"}, "note": "grof gehakt", "display": "10 g verse koriander, grof gehakt"},
+            ],
+            tags=[{"id": "id-Vlees", "name": "Vlees", "slug": "vlees"}],
+        )
+        bolognese = test_recipe_nutrition.recipe(
+            2,
+            "Bolognese",
+            620,
+            recipeIngredient=[{"food": {"name": "gehaktmix"}, "note": "", "display": "400 g gehaktmix"}],
+            tags=[{"id": "id-Vlees", "name": "Vlees", "slug": "vlees"}],
+        )
+        self.add(dahl, bolognese)
+
+        # Cache zoals die er vóór 4.34.2 uitziet: zonder kolom `derived_version`, met de oude `derived` ("vlees") en een verse
+        # `synced_at`, terwijl `updatedAt` in Mealie niet veranderde.
+        await auth.ensure_db()
+        async with auth.connect() as conn:
+            await conn.executescript(recipe_nutrition.SCHEMA)
+            for table, column, kind in recipe_nutrition.COLUMN_MIGRATIONS:
+                if column != "derived_version":
+                    await conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
+            now = time.time()
+            for item in (dahl, bolognese):
+                await conn.execute(
+                    """
+                    INSERT INTO mealie_recipe_nutrition (recipe_id, slug, name, updated_at, kcal, card, fetched_at, nutrition,
+                      tags, categories, minutes, created_at, rating, derived, auto_tags)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        item["id"],
+                        item["slug"],
+                        item["name"],
+                        item["updatedAt"],
+                        450,
+                        json.dumps(mealie.recipe_card(item)),
+                        now,
+                        json.dumps({"calories": 450}),
+                        json.dumps([{"slug": "vlees", "name": "Vlees"}]),
+                        json.dumps([]),
+                        None,
+                        "",
+                        None,
+                        json.dumps({"diet": "", "proteins": ["vlees"]}),
+                        json.dumps({"added": ["Vlees"], "declined": []}),
+                    ),
+                )
+            await conn.execute(
+                "INSERT INTO mealie_recipe_nutrition_meta (id, base, synced_at) VALUES (1, ?, ?)",
+                (mealie.normalize_url(test_recipe_nutrition.URL), now),
+            )
+            await conn.commit()
+
+        patches: list[tuple[str, list[str]]] = []
+
+        def mock_tags(api: Any) -> None:
+            def create_tag(request: httpx.Request) -> httpx.Response:
+                name = json.loads(request.content)["name"]
+                return httpx.Response(201, json={"id": f"id-{name}", "name": name, "slug": name.lower()})
+
+            def patch(request: httpx.Request, slug: str) -> httpx.Response:
+                tags = json.loads(request.content)["tags"]
+                patches.append((slug, [tag["name"] for tag in tags]))
+                self.recipes[slug] = {**self.recipes[slug], "tags": tags}
+                return httpx.Response(200, json=self.recipes[slug])
+
+            api.get(f"{test_recipe_nutrition.URL}/api/organizers/tags").mock(return_value=httpx.Response(200, json={"items": []}))
+            api.get(url__regex=rf"^{test_recipe_nutrition.URL}/api/organizers/tags/slug/").mock(return_value=httpx.Response(404))
+            api.post(f"{test_recipe_nutrition.URL}/api/organizers/tags").mock(side_effect=create_tag)
+            api.patch(url__regex=rf"^{test_recipe_nutrition.URL}/api/recipes/(?P<slug>[a-z0-9-]+)$").mock(side_effect=patch)
+
+        with routes() as api:
+            self.mock_mealie(api)
+            mock_tags(api)
+            found = await recipe_nutrition.search("", {}, wanted=recipe_nutrition.Filters(diet="veganistisch"))
+            if recipe_nutrition.tags_running():
+                await recipe_nutrition.tags_running()
+            self.assertEqual([r["name"] for r in found["recipes"]], ["Linzen dahl"], "derived is direct opnieuw berekend")
+            self.assertEqual(recipe_nutrition.refresh_progress(), {"done": 2, "total": 2}, "beide oude rijen één keer opgehaald")
+            self.assertEqual(
+                patches,
+                [("recept-1", ["Veganistisch", "Vegetarisch"])],
+                "Vlees is weg bij het veganistische recept en blijft staan bij de gehaktmix",
+            )
+
+            # De volgende ronde haalt geen ongewijzigd recept opnieuw op.
+            self.details.clear()
+            patches.clear()
+            await self.refresh()
+            if recipe_nutrition.tags_running():
+                await recipe_nutrition.tags_running()
+            self.assertEqual(self.details, [], "na de eenmalige herberekening geen extra verzoeken")
+            self.assertEqual(recipe_nutrition.refresh_progress(), {"done": 0, "total": 0})
+            self.assertEqual(patches, [])
+
+
+class SharedPriceDirtyMissingImportsTest(PricesCase):
+    """Melding #377 (27 december 2026): op een installatie zonder geïmporteerde e-mailbevestigingen ontbreekt de tabel
+    `imported_purchases`. Zodra een gesynchroniseerde bestelling een `accounts`-rij in `shared_price_dirty` zet, faalt
+    `shared_price_dirty.refresh()` met `no such table: imported_purchases` en loopt `shared_price_dirty` niet meer leeg."""
+
+    async def test_2026_12_27_refresh_drains_accounts_dirty_rows_without_imported_purchases_table(self) -> None:
+        from mealieshopper import shared_price_dirty, shared_price_overlay
+
+        item = {"productId": 123, "title": "AH Halfvolle melk", "brand": "AH", "unitSize": "1 l", "price": 1.39, "quantity": 1}
+        await self.ah_order(1001, "delivered", "2026-12-20", item)
+        with mock.patch.object(prices, "_now", return_value="2026-12-27T08:00:00+00:00"):
+            await shared_price_overlay.prepare("ah")
+        async with prices._connect() as conn:
+            self.assertNotIn("imported_purchases", await prices._tables(conn))
+
+        # Een volgende synchronisatie van dezelfde bestelling zet via de trigger een `accounts`-rij in `shared_price_dirty`.
+        await self.ah_order(1001, "delivered", "2026-12-20", item)
+        async with prices._connect() as conn:
+            kinds = {row[0] for row in await conn.execute_fetchall("SELECT kind FROM shared_price_dirty WHERE store='ah'")}
+            self.assertIn(shared_price_dirty.ACCOUNTS, kinds)
+            with mock.patch.object(shared_price_dirty.log, "warning") as warning:
+                clean = await shared_price_dirty.refresh(conn, None, "ah", "2026-12-27")
+            self.assertTrue(clean, "refresh mag niet falen als imported_purchases niet bestaat")
+            self.assertEqual(warning.call_count, 0)
+            self.assertEqual(await conn.execute_fetchall("SELECT * FROM shared_price_dirty WHERE store='ah'"), [])
+            self.assertTrue(await shared_price_dirty.ready(conn, "ah", "", "2026-12-27"))
+
+
+@unittest.skipUnless(shutil.which("node"), "Node is niet geinstalleerd")
+class StepIngredientsListTest(unittest.TestCase):
+    """Melding #379 (27 december 2026): onder een bereidingsstap stonden de ingrediënten achter elkaar met losse punten ertussen;
+    op een telefoon plakten die aan de tekst of kwamen ze alleen op een regel."""
+
+    def test_2026_12_27_the_ingredients_of_a_step_are_a_list_without_separators(self) -> None:
+        recipe = test_recipe_view.recipe()
+        recipe["steps"][0]["uses"] = [0, 1]
+        script = "\n".join([test_recipe_view.PRELUDE, test_recipe_view.view_source(), f"out(renderCookView({json.dumps(recipe)}));"])
+        result = subprocess.run(["node", "-e", script], capture_output=True, text=True, timeout=30, check=False)
+        self.assertEqual(result.returncode, 0, result.stderr[-2000:])
+        uses = re.findall(r'<ul class="cook-step__uses"[^>]*>(.*?)</ul>', json.loads(result.stdout), re.S)
+        self.assertEqual(
+            uses[0], '<li class="cook-step__use"><b>400 g</b> spaghetti</li><li class="cook-step__use">zout naar smaak</li>', "geen losse punten"
+        )
+
+
+class IngredientNoteCommaTest(test_cook_step_links.CookLinksCase):
+    """Melding #380 (27 december 2026): Mealie plakt de notitie met een spatie achter het ingrediënt, dus de komma die er bij
+    andere porties wel stond ("75 g cheddar, geraspt"), ontbrak bij de gewone porties ("150 g cheddar geraspt")."""
+
+    GRAM: ClassVar[dict[str, Any]] = {"name": "gram", "abbreviation": "g", "useAbbreviation": True}
+
+    def recipe(self) -> dict[str, Any]:
+        def line(quantity: float | None, food: str | None, note: str, display: str, unit: dict[str, Any] | None = None) -> dict[str, Any]:
+            return {"quantity": quantity, "unit": unit, "food": {"name": food} if food else None, "note": note, "display": display}
+
+        return {
+            **test_cook_step_links.recipe(),
+            "recipeIngredient": [
+                line(150, "cheddar", "geraspt", "150 g cheddar geraspt", self.GRAM),
+                line(400, "kidneybonen", "1 blik, afgespoeld", "400 g kidneybonen 1 blik, afgespoeld", self.GRAM),
+                line(400, "tomaten", "(cherry) uit blik", "400 g tomaten (cherry) uit blik", self.GRAM),
+                line(0.5, "komkommer", "in blokjes", "¹/₂ komkommer in blokjes"),
+                line(None, "zout", "naar smaak", "zout naar smaak"),
+                line(2, None, "uien", "2 uien"),
+                line(125, "crème fraîche", "", "125 g crème fraîche", self.GRAM),
+            ],
+        }
+
+    async def test_2026_12_27_the_note_has_the_same_comma_at_every_scale(self) -> None:
+        from mealieshopper import mealie, recipe_nutrition
+
+        plain = [
+            "150 g cheddar, geraspt",
+            "400 g kidneybonen, 1 blik, afgespoeld",
+            "400 g tomaten (cherry) uit blik",
+            "¹/₂ komkommer, in blokjes",
+            "zout, naar smaak",
+            "2 uien",
+            "125 g crème fraîche",
+        ]
+        double = [
+            "300 g cheddar, geraspt",
+            "800 g kidneybonen, 1 blik, afgespoeld",
+            "800 g tomaten (cherry) uit blik",
+            "1 komkommer, in blokjes",
+            "zout, naar smaak",
+            "4 uien",
+            "250 g crème fraîche",
+        ]
+        plan = [{"id": 1, "recipe": {"slug": "pasta-pesto"}}, {"id": 2, "recipe": {"slug": "pasta-pesto"}, "recipeScale": 2}]
+        with (
+            test_cook_step_links.routes() as api,
+            mock.patch.object(mealie, "group_slug", new_callable=mock.AsyncMock, return_value="thuis"),
+            mock.patch.object(mealie, "get_meal_plan", new_callable=mock.AsyncMock, return_value=plan),
+            mock.patch.object(recipe_nutrition, "remember", new_callable=mock.AsyncMock) as remember,
+        ):
+            api.get(test_cook_step_links.RECIPE).mock(return_value=httpx.Response(200, json=self.recipe()))
+            detail = (await self.client.get("/api/mealie/recipes/pasta-pesto")).get_json()
+            week = await mealie.get_meal_plan_with_recipes("2026-12-27", "2026-12-27")
+        self.assertEqual([item["line"] for item in detail["ingredients"]], plain, "Recepten zoeken")
+        shown = [[item["display"] for item in entry["recipeDetail"]["recipeIngredient"]] for entry in week]
+        self.assertEqual(shown, [plain, double], "het weekmenu, bij de gewone en bij dubbele porties")
+        seen = remember.call_args_list[0].args[0]["recipeIngredient"][0]["display"]
+        self.assertEqual(seen, "150 g cheddar geraspt", "het dieetfilter rekent met de weergave van Mealie zelf")
+
+
+class PasskeyIdOnceTest(test_users.UsersTestCase):
+    """Melding van 30 december 2026: een passkey-id kan maar een keer worden geregistreerd, zoals WebAuthn voorschrijft."""
+
+    async def test_2026_12_30_a_passkey_id_is_registered_only_once(self) -> None:
+        first, second = test_users.FakeAuthenticator(), test_users.FakeAuthenticator()
+        second.credential_id = first.credential_id
+        anna = await self.join("anna")
+        answers: list[int] = []
+        for client, phone in ((self.admin, first), (anna, second)):
+            options = (await self.post("/api/auth/register/options", client=client)).get_json()["options"]
+            response = await self.post("/api/auth/register/verify", {"credential": phone.create(options["challenge"])}, client)
+            answers.append(response.status_code)
+        self.assertEqual(answers, [200, 409])
+        self.assertEqual((await anna.get("/api/auth/status")).get_json()["credentialCount"], 0)
+        browser = self.client_for(self.app)
+        options = (await self.post("/api/auth/login/options", client=browser)).get_json()["options"]
+        done = await self.post("/api/auth/login/verify", {"credential": first.get(options["challenge"])}, browser)
+        self.assertEqual((done.status_code, done.get_json().get("username")), (200, "admin"), "de geregistreerde passkey werkt nog")
+
+
+class SignInTest20261230(test_users.UsersTestCase):
+    """2026-12-30: grenzen bij het inloggen gelden voor wie ze raakt, en passkeys en sessies volgen elkaar."""
+
+    AWAY: ClassVar[dict[str, str]] = {"X-Forwarded-For": "203.0.113.200"}
+
+    async def add_passkey(self, phone: test_users.FakeAuthenticator, client: AppClient | None = None) -> ReadResponse:
+        options = (await self.post("/api/auth/register/options", client=client)).get_json()["options"]
+        return await self.post("/api/auth/register/verify", {"credential": phone.create(options["challenge"])}, client)
+
+    async def signed_in(self, client: AppClient) -> bool:
+        return bool((await client.get("/api/auth/status")).get_json()["authenticated"])
+
+    async def test_2026_12_30_attempts_of_others_do_not_lock_a_known_browser(self) -> None:
+        """Mislukte pogingen van anderen sloten het wachtwoord voor het hele huishouden."""
+        for n in range(30):
+            await self.client_for(self.app).post(
+                "/api/auth/password/login", json={"username": "admin", "password": "fout"}, headers={"X-Forwarded-For": f"203.0.113.{n + 1}"}
+            )
+        login = {"username": "admin", "password": test_users.PASSWORD}
+        self.assertEqual((await self.client_for(self.app).post("/api/auth/password/login", json=login, headers=self.AWAY)).status_code, 429)
+        self.assertEqual((await self.admin.post("/api/auth/password/login", json=login, headers=self.AWAY)).status_code, 200)
+        change = {"username": "admin", "password": "een-nieuw-wachtwoord-9", "currentPassword": test_users.PASSWORD}
+        self.assertEqual((await self.admin.post("/api/auth/password", json=change, headers=self.AWAY)).status_code, 200)
+
+    async def test_2026_12_30_only_a_trusted_proxy_sets_the_address(self) -> None:
+        """De app nam het adres uit X-Forwarded-For over van iedereen die verbinding maakte."""
+        seen: list[tuple[str, str]] = []
+
+        async def inner(scope: Any, receive: Any, send: Any) -> None:
+            seen.append((scope["client"][0], scope["scheme"]))
+
+        for peer in ("172.18.0.2", "203.0.113.9"):
+            scope = {
+                "type": "http",
+                "scheme": "http",
+                "client": (peer, 1),
+                "headers": [(b"x-forwarded-for", b"198.51.100.7"), (b"x-forwarded-proto", b"https")],
+            }
+            await ForwardedHeaders(inner)(scope, None, None)  # type: ignore[arg-type]
+        self.assertEqual(seen, [("198.51.100.7", "https"), ("203.0.113.9", "http")])
+
+    async def test_2026_12_30_a_passkey_login_keeps_its_own_challenge(self) -> None:
+        """Elke aanvraag om met een passkey in te loggen verving de uitdaging van de vorige."""
+        phone = test_users.FakeAuthenticator()
+        await self.add_passkey(phone)
+        first, second = self.client_for(self.app), self.client_for(self.app)
+        challenges = [
+            (await self.post("/api/auth/login/options", client=client)).get_json()["options"]["challenge"] for client in (first, second, second)
+        ]
+        proof = {"credential": phone.get(challenges[0])}
+        self.assertEqual((await self.post("/api/auth/login/verify", proof, first)).status_code, 200)
+        self.assertEqual((await self.post("/api/auth/login/verify", proof, second)).status_code, 400, "een uitdaging werkt een keer")
+        self.assertEqual((await self.post("/api/auth/login/verify", {"credential": phone.get(challenges[1])}, second)).status_code, 200)
+
+    async def test_2026_12_30_a_passkey_counter_that_goes_back_is_logged(self) -> None:
+        """Een teller die terugloopt viel niet op. Inloggen blijft werken, ook met een passkey die altijd 0 meldt."""
+        phone = test_users.FakeAuthenticator()
+        await self.add_passkey(phone)
+        for stored, logged in ((0, 0), (9, 1)):
+            with closing(db()) as conn, conn:
+                conn.execute("UPDATE passkey_credentials SET sign_count = ?", (stored,))
+            challenge = (await self.post("/api/auth/login/options")).get_json()["options"]["challenge"]
+            self.assertEqual((await self.post("/api/auth/login/verify", {"credential": phone.get(challenge)})).status_code, 200)
+            entries = (await self.admin.get("/api/audit?service=auth")).get_json()["entries"]
+            self.assertEqual(len(entries), logged)
+
+    async def test_2026_12_30_deleting_a_passkey_signs_out_the_other_devices(self) -> None:
+        """Wie met de verwijderde passkey was ingelogd, bleef ingelogd."""
+        phone = test_users.FakeAuthenticator()
+        await self.add_passkey(phone)
+        other, anna = self.client_for(self.app), await self.join("anna")
+        challenge = (await self.post("/api/auth/login/options", client=other)).get_json()["options"]["challenge"]
+        await self.post("/api/auth/login/verify", {"credential": phone.get(challenge)}, other)
+        self.assertTrue(await self.signed_in(other))
+        self.assertEqual((await self.admin.delete(f"/api/auth/credentials/{test_users.b64(phone.credential_id)}")).status_code, 200)
+        self.assertEqual([await self.signed_in(client) for client in (self.admin, other, anna)], [True, False, True])
+
+    async def test_2026_12_30_an_older_session_confirms_before_it_adds_a_passkey(self) -> None:
+        """Een passkey toevoegen vroeg niets, hoe oud de sessie ook was. Vlak na het inloggen blijft dat zo."""
+        self.assertEqual((await self.post("/api/auth/register/options")).status_code, 200)
+        token = await auth.create_token("owner", "admin", auth_time=int(auth.utcnow().timestamp()) - 3600)
+        self.admin.set_cookie(auth.SESSION_COOKIE_NAME, token)
+        self.assertEqual((await self.post("/api/auth/register/options")).status_code, 403)
+        confirmed = await self.post("/api/auth/register/options", {"confirm": {"password": test_users.PASSWORD}})
+        self.assertEqual(confirmed.status_code, 200)
+
+    async def test_2026_12_30_logging_out_ends_a_bearer_session(self) -> None:
+        """Uitloggen met het token in de Authorization-header liet het token geldig."""
+        headers = {"Authorization": f"Bearer {await auth.create_token('owner', 'admin')}"}
+        client = self.client_for(self.app)
+        self.assertTrue((await client.get("/api/auth/status", headers=headers)).get_json()["authenticated"])
+        await client.post("/api/auth/logout", json={}, headers=headers)
+        self.assertFalse((await client.get("/api/auth/status", headers=headers)).get_json()["authenticated"])
+
+    async def test_2026_12_30_a_refused_passkey_gives_a_clear_message(self) -> None:
+        """De melding was de Engelse tekst van de bibliotheek; die staat nu in het log."""
+        phone = test_users.FakeAuthenticator(origin="https://elders.example")
+        with self.assertLogs("mealieshopper.auth", "WARNING") as seen:
+            response = await self.add_passkey(phone)
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("De passkey is niet geaccepteerd", response.get_json()["error"])
+        self.assertNotIn("elders.example", response.text)
+        self.assertIn("elders.example", seen.output[0])
+
+    async def test_2026_12_30_registering_apps_makes_room_and_is_logged_in_moderation(self) -> None:
+        """Een volle lijst nieuwe AI-apps hield een echte app tegen, en elk geweigerd verzoek kreeg een regel in het auditlog."""
+        body = {"client_name": "App", "redirect_uris": ["https://app.example/cb"]}
+        for n in range(105):
+            headers = {"X-Forwarded-For": f"203.0.113.{n % 10 + 1}"}
+            self.assertEqual((await self.client_for(self.app).post("/oauth/register", json=body, headers=headers)).status_code, 201)
+        busy = [(await self.client_for(self.app).post("/oauth/register", json=body, headers=self.AWAY)).status_code for _ in range(25)]
+        self.assertEqual((busy.count(201), busy.count(429)), (20, 5), "per adres is er wel een grens")
+        for _ in range(100):
+            await self.client_for(self.app).post("/mcp", json={}, headers=self.AWAY)
+        self.assertLessEqual((await self.admin.get("/api/audit?service=mcp")).get_json()["total"], 105)
+
+
+class FirstRunTest20261230(AuthPasswordTestCase):
+    async def test_2026_12_30_a_public_address_needs_the_setup_code(self) -> None:
+        """Een nieuwe installatie instellen vraagt vanaf een openbaar adres de installatiecode."""
+        body = {"username": "admin", "password": PASSWORD}
+        away = await self.new_client().post("/api/auth/password", json=body, headers={"X-Forwarded-For": "203.0.113.9"})
+        self.assertEqual(away.status_code, 403)
+        home = await self.new_client().post("/api/auth/password", json=body, headers={"X-Forwarded-For": "192.168.1.9"})
+        self.assertEqual(home.status_code, 200)
+
+
+class HardeningWebTest(AppTestCase):
+    """Verzoeken van 30 december 2026: de app is voorzichtiger met adressen, koppelingen, foutteksten en links van buiten. De hele
+    regels staan in test_hardening_web.py."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        folder = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(folder.cleanup)
+        patcher = mock.patch.dict(os.environ, {"MEALIESHOPPER_DATA_DIR": folder.name, "PASSKEY_AUTH_ENABLED": "false"})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.client = self.client_for(create_app())
+
+    async def test_2026_12_30_an_import_looks_at_the_address_behind_the_name(self) -> None:
+        from mealieshopper import mealie, urls
+
+        with (
+            mock.patch.object(urls, "_lookup", new_callable=mock.AsyncMock, return_value=["192.168.1.20"], create=True),
+            mock.patch.object(mealie, "import_from_url", new_callable=mock.AsyncMock, return_value="soep") as imported,
+            mock.patch.object(mealie, "recipe_page_url", new_callable=mock.AsyncMock, return_value=""),
+        ):
+            reply = await self.client.post("/api/mealie/import", json={"url": "https://recepten.example.org/soep"})
+        self.assertEqual(reply.status_code, 400)
+        imported.assert_not_called()
+
+    async def test_2026_12_30_ah_is_linked_only_after_starting_in_the_app(self) -> None:
+        from mealieshopper import ah
+
+        with mock.patch.object(ah, "exchange_and_store_oauth_code", new_callable=mock.AsyncMock) as exchange:
+            for path in ("/api/ah/auth/callback?code=x", "/api/ah/auth/proxy/callback?code=x"):
+                self.assertIn("ah_error", (await self.client.get(path)).headers["Location"])
+            exchange.assert_not_called()
+            await self.client.get("/api/ah/auth/start", headers={"Sec-Fetch-Site": "same-origin"})
+            self.assertIn("ah_connected", (await self.client.get("/api/ah/auth/callback?code=x")).headers["Location"])
+        exchange.assert_awaited_once()
+
+    async def test_2026_12_30_the_ah_login_pages_are_closed_when_nobody_is_linking(self) -> None:
+        with served(httpx.Response(200, text="ok")) as page:
+            reply = await self.client.get("/api/ah/auth/proxy/login")
+        self.assertEqual((reply.status_code, page.called), (403, False))
+
+    async def test_2026_12_30_a_storage_error_names_no_path(self) -> None:
+        failure = PermissionError(13, "Permission denied", "/data/auth.sqlite3")
+        with mock.patch.object(auth, "current_user", side_effect=failure):
+            reply = await self.client.get("/api/auth/status")
+        self.assertEqual((reply.status_code, list(reply.get_json())), (503, ["error"]))
+        self.assertNotIn("auth.sqlite3", reply.text)
+
+    async def test_2026_12_30_every_answer_carries_the_browser_headers(self) -> None:
+        reply = await self.client.get("/")
+        self.assertEqual((reply.headers.get("X-Content-Type-Options"), reply.headers.get("Referrer-Policy")), ("nosniff", "same-origin"))
+
+    @unittest.skipUnless(shutil.which("node"), "Node is niet geïnstalleerd")
+    async def test_2026_12_30_a_recipe_link_is_a_web_address(self) -> None:
+        script = (Path(__file__).resolve().parents[1] / "static" / "ah_planner.js").read_text(encoding="utf-8")
+        found = re.search(r"^function renderAhPlannerOther\(.*?^}$", script, re.S | re.M)
+        assert found
+        page = (
+            f"{SAFE_URL_JS}const t = String; const escapeHtml = String;\n{found.group(0)}\n"
+            "const show = (url) => renderAhPlannerOther({ kind: 'product', title: 'Soep', url }, { goes: () => true, menuNote: null });\n"
+            "console.log(JSON.stringify([show('javascript:void(0)'), show('https://www.ah.nl/x')]));"
+        )
+        done = subprocess.run(["node", "-e", page], capture_output=True, text=True, timeout=30, check=True)
+        other, web = json.loads(done.stdout)
+        self.assertNotIn("<a ", other)
+        self.assertIn('href="https://www.ah.nl/x"', web)
+
+    async def test_2026_12_30_the_invitation_says_the_household_shares_the_links(self) -> None:
+        self.assertIn('data-i18n="users.invite_shared"', (await self.client.get("/")).text)
+
+
+class DeploymentTest(test_hardening_deploy.AuthPasswordTestCase):
+    """Meldingen van 30 december 2026 over de uitrol: alleen https, `secret.key` en de gebruiker van de container."""
+
+    async def test_2026_12_30_http_can_be_switched_off(self) -> None:
+        self.assertEqual((await self.client.get("/api/auth/status")).status_code, 200, "http in het eigen netwerk blijft werken")
+        with mock.patch.dict(os.environ, {"MEALIESHOPPER_REQUIRE_HTTPS": "true"}):
+            self.assertEqual((await self.setup_password()).status_code, 403)
+            self.assertEqual((await self.client.get("/healthz")).status_code, 200)
+            reply = await self.client.get("/api/auth/status", headers=test_hardening_deploy.TLS)
+            self.assertEqual((reply.status_code, reply.headers["Strict-Transport-Security"]), (200, "max-age=2592000"))
+
+    async def test_2026_12_30_the_rights_of_an_existing_secret_key_are_tightened(self) -> None:
+        with mock.patch.dict(os.environ, {"MEALIESHOPPER_AUTH_SECRET": ""}):
+            path = auth.data_dir() / "secret.key"
+            path.write_text("ab" * 32, encoding="ascii")
+            path.chmod(0o644)
+            auth._master_secrets.clear()
+            self.addCleanup(auth._master_secrets.clear)
+            self.assertEqual(await auth.master_secret(), "ab" * 32)
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+
+    def test_2026_12_30_the_container_gives_up_root(self) -> None:
+        entrypoint = test_hardening_deploy.entrypoint
+        with mock.patch.object(entrypoint, "leave_root") as leave, mock.patch.object(entrypoint.os, "execvp") as start:
+            start.side_effect = lambda *_: self.assertTrue(leave.called, "voor het starten van de server")
+            entrypoint.main(["docker-entrypoint.py", "hypercorn", "run:app"])
+        start.assert_called_once()

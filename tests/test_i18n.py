@@ -18,6 +18,7 @@ STATIC = ROOT / "static"
 HTML = (ROOT / "templates" / "index.html").read_text(encoding="utf-8")
 SOURCES = {
     "app.js": (STATIC / "app.js").read_text(encoding="utf-8"),
+    "connectors.js": (STATIC / "connectors.js").read_text(encoding="utf-8"),
     "recipe_view.js": (STATIC / "recipe_view.js").read_text(encoding="utf-8"),
     "recipe_nav.js": (STATIC / "recipe_nav.js").read_text(encoding="utf-8"),
     "plan_drag.js": (STATIC / "plan_drag.js").read_text(encoding="utf-8"),
@@ -25,6 +26,7 @@ SOURCES = {
     "categories.js": (STATIC / "categories.js").read_text(encoding="utf-8"),
     "onboarding.js": (STATIC / "onboarding.js").read_text(encoding="utf-8"),
     "users.js": (STATIC / "users.js").read_text(encoding="utf-8"),
+    "oidc.js": (STATIC / "oidc.js").read_text(encoding="utf-8"),
     "ai.js": (STATIC / "ai.js").read_text(encoding="utf-8"),
     "orders.js": (STATIC / "orders.js").read_text(encoding="utf-8"),
     "purchase_views.js": (STATIC / "purchase_views.js").read_text(encoding="utf-8"),
@@ -210,7 +212,7 @@ class PageTest(AppTestCase):
         for key in keys:
             self.assertIn(key, EN, key)
             self.assertEqual(placeholders(NL[key]), placeholders(EN[key]), key)
-        self.assertIn("'s nachts", NL["aireview.loose_nightly"])
+        self.assertIn("dagelijkse ronde", NL["aireview.loose_nightly"])
 
     def test_scripts_load_in_the_right_order(self):
         order = [HTML.index(name) for name in ("i18n.js", "i18n/nl.js", "i18n/en.js", "app.js", "onboarding.js")]

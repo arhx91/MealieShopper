@@ -22,6 +22,7 @@ from . import (
     ah_explore,
     ah_lists,
     ah_orders,
+    ah_pending,
     ah_planner,
     ah_recipes,
     ai_match,
@@ -34,13 +35,17 @@ from . import (
     cart_memory,
     compression,
     compute,
+    connector_status,
     crisp,
     crisp_orders,
     deals,
+    error_message,
     factory_reset,
+    first_run,
     gc_watch,
     hellofresh,
     http_client,
+    https_policy,
     image_cache,
     jumbo,
     jumbo_explore,
@@ -53,8 +58,10 @@ from . import (
     mcp_http,
     mealie,
     mealie_images,
+    offer_translate,
     offers,
     offers_schedule,
+    oidc,
     onboarding,
     picnic,
     picnic_explore,
@@ -71,6 +78,7 @@ from . import (
     recipe_diet,
     recipe_nutrition,
     request_body,
+    security_headers,
     server_settings,
     shared_links,
     shared_links_export,
@@ -139,6 +147,9 @@ AH_PROXY_BLOCKED_RESPONSE_HEADERS: frozenset[str] = frozenset(
         "upgrade",
         "date",
         "server",
+        # Gelden voor het hele adres van MealieShopper, niet alleen voor de pagina's van AH eronder.
+        "clear-site-data",
+        "service-worker-allowed",
     }
 )
 
@@ -205,6 +216,7 @@ def create_app() -> Quart:
     app.asgi_app = ForwardedHeaders(FinishAfterDisconnect(app.asgi_app))  # type: ignore[method-assign]
     # Met MEALIESHOPPER_TELEMETRY: de duur van elke aanvraag, buiten om de rest heen en voor de eerste before_request (telemetry.py).
     telemetry.register(app)
+    https_policy.register(app)  # MEALIESHOPPER_REQUIRE_HTTPS: weigert http, voor elke andere controle
 
     @app.before_request
     async def _shared_foreground_start() -> None:
@@ -233,9 +245,11 @@ def create_app() -> Quart:
         # Het tabblad Recepten bij Aanbiedingen: aan met de omgevingsvariabele, of zodra er een AI-sleutel is ingesteld (zie ai_review.py).
         return {"offers_recipes_visible": app.config["OFFERS_RECIPES"] or await ai_review.configured()}
 
+    security_headers.register(app)
     audit.register_routes(app)
     auth.register_routes(app)
     auth_password.register_routes(app)
+    oidc.register_routes(app)
     onboarding.register_routes(app)
     factory_reset.register_routes(app)
     backup.register_routes(app)
@@ -266,6 +280,10 @@ def create_app() -> Quart:
                 app.logger.info("Pauze van de afbeeldingencache opgeheven voor %s", host)
         except (sqlite3.Error, OSError):
             app.logger.warning("Kon de pauze van de afbeeldingencache niet opheffen", exc_info=True)
+        try:
+            await first_run.announce()  # de installatiecode voor een eerste start vanaf een openbaar adres
+        except (sqlite3.Error, OSError):
+            app.logger.warning("Kon de installatiecode niet klaarzetten", exc_info=True)
         if gc_watch.freeze_wanted():
             # Na het opstartwerk en voor de achtergrondtaken en de eerste aanvraag: zie gc_watch.py. Een volle ronde loopt hierna
             # alleen langs wat sindsdien bij kwam. De `collect` vooraf houdt de loop een keer kort vast, voordat er iets te doen is.
@@ -298,13 +316,10 @@ def create_app() -> Quart:
     @app.errorhandler(sqlite3.Error)
     @app.errorhandler(OSError)
     async def database_error(exc):
-        app.logger.exception("Storage error")
-        message = tr(
-            "Auth database is niet bereikbaar. Controleer MEALIESHOPPER_DATA_DIR en de /data volume mount/rechten.",
-            "The auth database is not reachable. Check MEALIESHOPPER_DATA_DIR and the /data volume mount and permissions.",
-        )
+        app.logger.exception("Storage error")  # de fout zelf noemt paden: alleen in het logboek
+        message = error_message.storage()
         if request.path.startswith("/api/"):
-            return jsonify({"error": message, "detail": str(exc)}), 503
+            return jsonify({"error": message}), 503
         return message, 503
 
     @app.before_request
@@ -316,7 +331,10 @@ def create_app() -> Quart:
 
     @app.get("/")
     async def index(**_route):
-        return await render_template("index.html", public_base_url=await public_base_url(), build_channel=about.build_channel())
+        # `week_start_hint`: de eerste dag van de week die de server al weet (mealie.week_start_hint), voor `data-week-start`.
+        return await render_template(
+            "index.html", public_base_url=await public_base_url(), build_channel=about.build_channel(), week_start_hint=await mealie.week_start_hint()
+        )
 
     # Elke pagina heeft een eigen adres (/recipes, /cart, /stores/ah/orders, ...): de server geeft dezelfde pagina terug en
     # static/router.js toont het juiste scherm. Zo werken herladen, een bladwijzer en Ctrl+klik naar een nieuw tabblad.
@@ -338,6 +356,12 @@ def create_app() -> Quart:
     async def about_info():
         return jsonify(await about.about())
 
+    @app.get("/api/connectors/status")
+    async def connectors_status():
+        response = jsonify(connector_status.status())
+        response.headers["Cache-Control"] = "no-store"
+        return response
+
     # Alleen de beheerder: /api/update staat in auth.ADMIN_PREFIXES.
     @app.get("/api/update")
     async def update_status():
@@ -358,7 +382,7 @@ def create_app() -> Quart:
             return jsonify(await mealie.get_meal_plan_with_recipes(start, end))
         except Exception as exc:
             app.logger.exception("Mealplan error")
-            return jsonify({"error": str(exc) or tr("Fout bij ophalen weekmenu", "Could not load the week menu")}), 424
+            return jsonify({"error": error_message.shown(exc) or tr("Fout bij ophalen weekmenu", "Could not load the week menu")}), 424
 
     # Het weekmenu plannen: elke wijziging gaat meteen naar Mealie (zie mealie.py). Iedereen die is ingelogd mag dit, net als
     # recepten importeren; daarom staan deze paden niet in auth.ADMIN_PREFIXES.
@@ -369,7 +393,7 @@ def create_app() -> Quart:
             return jsonify({"error": str(exc)}), 400
         except Exception as exc:  # noqa: BLE001 - Mealie is een externe dienst; toon zijn fout
             app.logger.exception("Mealie error")
-            return jsonify({"error": str(exc) or error_text}), 424
+            return jsonify({"error": error_message.shown(exc) or error_text}), 424
 
     async def reused_recipe(source_url: str) -> Any:
         """Bij `?reuse=1` (Inplannen): staat het recept al in Mealie (zelfde bron), dan dat recept in plaats van een nieuwe import."""
@@ -533,7 +557,7 @@ def create_app() -> Quart:
             return jsonify(await ah.search_recipes(query, page, wanted=wanted if wanted.active() else None))
         except Exception as exc:
             app.logger.exception("AH search error")
-            return jsonify({"error": str(exc) or tr("Zoeken mislukt", "Search failed")}), 424
+            return jsonify({"error": error_message.shown(exc) or tr("Zoeken mislukt", "Search failed")}), 424
 
     @app.get("/api/ah/recipes/saved")
     async def ah_saved_recipes():
@@ -548,7 +572,7 @@ def create_app() -> Quart:
             return jsonify(data)
         except Exception as exc:
             app.logger.exception("AH saved recipes error")
-            return jsonify({"error": str(exc) or tr("Bewaarde recepten ophalen mislukt", "Could not fetch saved recipes")}), 424
+            return jsonify({"error": error_message.shown(exc) or tr("Bewaarde recepten ophalen mislukt", "Could not fetch saved recipes")}), 424
 
     # De weekplanner van de AH-app (zie ah_planner.py): alleen lezen bij AH. *Naar weekmenu* zet de Allerhande-recepten en
     # de losse producten (als bestaand recept, eigen recept of menu) in het weekmenu van Mealie. Iedereen die is ingelogd mag
@@ -619,7 +643,7 @@ def create_app() -> Quart:
             return jsonify({"error": tr("Dit recept heeft geen afbeelding", "This recipe has no image")}), 404
         except Exception as exc:
             app.logger.exception("Mealie image error")
-            return jsonify({"error": str(exc) or tr("Afbeelding ophalen mislukt", "Could not fetch the image")}), 424
+            return jsonify({"error": error_message.shown(exc) or tr("Afbeelding ophalen mislukt", "Could not fetch the image")}), 424
         response = Response(data, mimetype=content_type)
         # Met ?v= (de afbeeldingsversie van Mealie) verandert het adres als het plaatje verandert.
         response.headers["Cache-Control"] = "private, max-age=31536000, immutable" if version else "private, max-age=3600"
@@ -633,7 +657,7 @@ def create_app() -> Quart:
             return jsonify(await ah.auth_status(verify=verify))
         except Exception as exc:
             app.logger.exception("AH auth status error")
-            return jsonify({"connected": False, "error": str(exc)}), 424
+            return jsonify({"connected": False, "error": error_message.shown(exc) or tr("mislukt", "failed")}), 424
 
     @app.post("/api/ah/auth/logout")
     async def ah_auth_logout():
@@ -646,7 +670,7 @@ def create_app() -> Quart:
             return jsonify({"lists": await ah.get_favorite_lists()})
         except Exception as exc:
             app.logger.exception("AH favorite lists error")
-            return jsonify({"error": str(exc) or tr("AH lijstjes ophalen mislukt", "Could not fetch AH lists")}), 424
+            return jsonify({"error": error_message.shown(exc) or tr("AH lijstjes ophalen mislukt", "Could not fetch AH lists")}), 424
 
     @app.get("/api/ah/favorite-lists/<list_id>/items")
     async def ah_favorite_list_items(list_id: str):
@@ -654,7 +678,9 @@ def create_app() -> Quart:
             return jsonify(await ah.get_favorite_list_items(list_id))
         except Exception as exc:
             app.logger.exception("AH favorite list items error")
-            return jsonify({"error": str(exc) or tr("AH lijstinhoud ophalen mislukt", "Could not fetch the contents of the AH list")}), 424
+            return jsonify(
+                {"error": error_message.shown(exc) or tr("AH lijstinhoud ophalen mislukt", "Could not fetch the contents of the AH list")}
+            ), 424
 
     @app.get("/api/ah/lists")
     async def ah_lists_overview():
@@ -676,7 +702,9 @@ def create_app() -> Quart:
             return jsonify({**await ah.get_favorite_list_items(list_id), "source": "ah"})
         except Exception as exc:
             app.logger.exception("AH list detail error")
-            return jsonify({"error": str(exc) or tr("AH lijstinhoud ophalen mislukt", "Could not fetch the contents of the AH list")}), 424
+            return jsonify(
+                {"error": error_message.shown(exc) or tr("AH lijstinhoud ophalen mislukt", "Could not fetch the contents of the AH list")}
+            ), 424
 
     @app.post("/api/ah/lists/<list_id>/sync")
     async def ah_list_sync(list_id: str):
@@ -684,7 +712,7 @@ def create_app() -> Quart:
             return jsonify(await ah_lists.sync_list(list_id))
         except Exception as exc:
             app.logger.exception("AH list sync error")
-            return jsonify({"error": str(exc) or tr("Synchroniseren mislukt", "Sync failed")}), 424
+            return jsonify({"error": error_message.shown(exc) or tr("Synchroniseren mislukt", "Sync failed")}), 424
 
     @app.patch("/api/ah/lists/<list_id>/items/<int:position>")
     async def ah_list_item_quantity(list_id: str, position: int):
@@ -717,7 +745,7 @@ def create_app() -> Quart:
             await ah.add_to_shopping_list(items)
         except Exception as exc:  # noqa: BLE001 - AH is onofficieel; geef de fout door
             app.logger.exception("AH list to cart error")
-            return jsonify({"error": str(exc) or tr("Toevoegen aan het mandje mislukt", "Adding to the basket failed")}), 424
+            return jsonify({"error": error_message.shown(exc) or tr("Toevoegen aan het mandje mislukt", "Adding to the basket failed")}), 424
         return jsonify(
             {
                 "added": len(items),
@@ -733,7 +761,7 @@ def create_app() -> Quart:
             return jsonify(await action())
         except Exception as exc:  # noqa: BLE001 - AH is onofficieel; toon de fout, de bewaarde kopie blijft staan
             app.logger.exception("AH order sync error")
-            return jsonify({"error": str(exc) or error_text}), 424
+            return jsonify({"error": error_message.shown(exc) or error_text}), 424
 
     @app.get("/api/ah/basket")
     async def ah_basket():
@@ -758,7 +786,7 @@ def create_app() -> Quart:
             return jsonify({"error": str(exc)}), 400
         except Exception as exc:  # noqa: BLE001 - AH is onofficieel; geef de fout door
             app.logger.exception("AH cart quantity error")
-            return jsonify({"error": str(exc) or tr("Mandje bijwerken mislukt", "Updating the basket failed")}), 424
+            return jsonify({"error": error_message.shown(exc) or tr("Mandje bijwerken mislukt", "Updating the basket failed")}), 424
 
     @app.get("/api/ah/orders")
     async def ah_orders_list():
@@ -896,7 +924,7 @@ def create_app() -> Quart:
             return jsonify({"error": str(exc)}), 400
         except Exception as exc:  # noqa: BLE001 - winkels zijn onofficieel; toon de fout, de bewaarde kopie blijft staan
             app.logger.exception("Offers error")
-            return jsonify({"error": str(exc) or error_text}), 424
+            return jsonify({"error": error_message.shown(exc) or error_text}), 424
 
     def offers_week() -> str:
         """De week van de aanbiedingen: `?week=` (een datum in de week die het weekmenu toont), anders de week van vandaag."""
@@ -1393,7 +1421,9 @@ def create_app() -> Quart:
             return jsonify({"error": tr("URL ontbreekt", "URL is missing")}), 400
         # Alleen een openbaar adres: geen Mealie, NAS of router op het eigen netwerk (urls.py, dezelfde regel als de MCP-tool).
         try:
-            url = urls.public_http_url(url)
+            url = await urls.check_public_url(url)
+        except urls.UnknownHost as exc:
+            return jsonify({"error": str(exc)}), 400
         except urls.UnsafeUrl:
             return jsonify(
                 {"error": tr("Alleen een openbaar http(s)-adres kan worden geimporteerd.", "Only a public http(s) address can be imported.")}
@@ -1404,7 +1434,7 @@ def create_app() -> Quart:
             return jsonify({"slug": slug, "mealieUrl": await mealie.recipe_page_url(slug)})
         except Exception as exc:
             app.logger.exception("Mealie import error")
-            return jsonify({"error": str(exc) or tr("Import mislukt", "Import failed")}), 424
+            return jsonify({"error": error_message.shown(exc) or tr("Import mislukt", "Import failed")}), 424
 
     def cart_candidate(product: dict[str, Any], quantity: Any, unit: Any) -> dict[str, Any]:
         packs, doubt = ah.assess_packs(quantity, unit, product.get("unitSize"))
@@ -1482,6 +1512,8 @@ def create_app() -> Quart:
 
         async def resolve(item: dict[str, Any]) -> dict[str, Any]:
             query = str(item.get("query") or "")
+            # Het weekmenu zoekt een Engelse naam uit Mealie in het Nederlands. Wat je zelf typt (zonder `compare`) blijft zoals het is.
+            term = offer_translate.search_term(query) if compare else query
             result = {
                 "query": query,
                 "display": item.get("display") or query,
@@ -1502,24 +1534,27 @@ def create_app() -> Quart:
 
             async def search_organic() -> list[dict[str, Any]]:
                 try:
-                    return candidates_of(await search(f"{prices.ORGANIC_QUERY} {query}", prices.COMPARE_LIMIT))
+                    return candidates_of(await search(f"{prices.ORGANIC_QUERY} {term}", prices.COMPARE_LIMIT))
                 except Exception:  # noqa: BLE001 - lukt de extra zoekopdracht niet, dan blijft het gewone product staan
                     return []
 
             try:
-                products = await search(query, prices.COMPARE_LIMIT if compare else prices.CHECK_LIST_SIZE)
+                products = await search(term, prices.COMPARE_LIMIT if compare else prices.CHECK_LIST_SIZE)
+                if not products and term != query:
+                    term = query  # de vertaling vindt niets: dan de naam zoals hij in Mealie staat
+                    products = await search(term, prices.COMPARE_LIMIT)
             except Exception as exc:  # noqa: BLE001 - een mislukte zoekopdracht geldt alleen voor deze regel
-                result["error"] = str(exc)
+                result["error"] = error_message.shown(exc) or tr("mislukt", "failed")
                 return result
             candidates = candidates_of(products)
             regular = candidates[0] if candidates else None  # het gewone voorstel bepaalt de soort, ook met Liever biologisch (#223)
             if organic and candidates:
-                candidates, found = await prices.organic_first(candidates, search_organic, query)
+                candidates, found = await prices.organic_first(candidates, search_organic, term)
                 result["organic"] = True
                 result["organicMissing"] = not found
             choice = choices.get(cart_memory.key(query))
             kept = await remembered_candidate(choice, candidates, candidates_of) if choice else None
-            listed = prices.check_list_candidates(candidates, compare, query, regular)
+            listed = prices.check_list_candidates(candidates, compare, term, regular)
             if kept:
                 # Je eigen keuze vooraan, ook voor Liever biologisch; het gewone voorstel en de vergelijking blijven eronder staan.
                 kept = {**kept, "remembered": True, "unitPrice": prices.unit_price(prices.per_item_price(kept), kept.get("unitSize"))}
@@ -1610,7 +1645,9 @@ def create_app() -> Quart:
                 else:
                     diagnostics.append({"query": query, "status": "niet gevonden"})
             except Exception as exc:
-                diagnostics.append({"query": item.get("query", "onbekend"), "status": "fout", "error": str(exc)})
+                diagnostics.append(
+                    {"query": item.get("query", "onbekend"), "status": "fout", "error": error_message.shown(exc) or tr("mislukt", "failed")}
+                )
 
         if not matched:
             return (
@@ -1627,7 +1664,7 @@ def create_app() -> Quart:
             await ah.add_to_shopping_list([{"productId": item["productId"], "quantity": item["quantity"]} for item in matched])
         except Exception as exc:
             app.logger.exception("AH cart error")
-            return jsonify({"error": str(exc)}), 424
+            return jsonify({"error": error_message.shown(exc) or tr("mislukt", "failed")}), 424
         await remember_choices("ah", items)
 
         skipped = [item for item in diagnostics if item["status"] != "gevonden"]
@@ -1664,7 +1701,7 @@ def create_app() -> Quart:
         die gaat naar het logboek en de gebruiker krijgt alleen een algemene melding.
         """
         if isinstance(exc, (ValueError, *user_errors)):
-            return jsonify({"error": str(exc) or f"{label} aanvraag ongeldig"}), 400
+            return jsonify({"error": error_message.shown(exc) or f"{label} aanvraag ongeldig"}), 400
         app.logger.exception("%s error", label)
         return jsonify({"error": f"{label} fout"}), 424
 
@@ -2143,11 +2180,11 @@ def create_app() -> Quart:
             # poging vast in het auditlog; het volledige antwoord staat alleen in het serverlogboek.
             return hellofresh_error(exc)
 
-    # Marley Spoon: het menu, en het recept in Mealie zetten (het detail vraagt het bezoekerstoken van de receptpagina)
+    # Marley Spoon: het menu, en het recept in Mealie zetten (het detail staat in de receptpagina)
     def marleyspoon_error(exc: Exception) -> Any:
         if isinstance(exc, marleyspoon.MarleySpoonError):
             app.logger.warning("Marley Spoon: %s", exc, exc_info=exc.__cause__ is not None)
-            return jsonify({"error": str(exc)}), 424
+            return jsonify({"error": error_message.shown(exc) or tr("mislukt", "failed")}), 424
         return store_error("Marley Spoon", exc)
 
     @app.get("/api/marleyspoon/menu")
@@ -2234,6 +2271,25 @@ def create_app() -> Quart:
     async def jumbo_cart():
         return await store_cart(jumbo, jumbo_error, jumbo.JumboAuthError)
 
+    # Open bestellingen (#367): live bij Jumbo, want ze veranderen nog; ze komen dus niet in de lokale kopie van Bestellingen.
+    @app.get("/api/jumbo/open-orders")
+    async def jumbo_open_orders():
+        try:
+            return jsonify({"orders": await jumbo.get_open_orders()})
+        except Exception as exc:  # noqa: BLE001
+            return jumbo_error(exc)
+
+    @app.post("/api/jumbo/open-orders/<order_id>/amend")
+    async def jumbo_open_order_amend(order_id: str):
+        """Begin met het aanpassen van een open bestelling, zoals de knop Aanpassen op jumbo.com.
+
+        Daarna gaan producten uit MealieShopper naar die bestelling. Opslaan of de wijziging weggooien doe je op jumbo.com.
+        """
+        try:
+            return jsonify(await jumbo.start_amend(order_id))
+        except Exception as exc:  # noqa: BLE001 - JumboBasketError is een ValueError met een eigen tekst: 400
+            return jumbo_error(exc)
+
     # Het Jumbo-lijstje: één lijstje, bewaard als lokale kopie en in dezelfde vorm als de AH-lijstjes.
 
     @app.get("/api/jumbo/lists")
@@ -2308,7 +2364,15 @@ def create_app() -> Quart:
         failed = {entry["productId"] for entry in result["failed"]}
         skipped += [entry["term"] or "" for entry in matched if entry["productId"] in failed]
         done = [entry for entry in matched if entry["productId"] not in failed]
-        return jsonify({"added": len(done), "units": sum(entry["quantity"] for entry in done), "name": snapshot.get("name"), "skippedItems": skipped})
+        return jsonify(
+            {
+                "added": len(done),
+                "units": sum(entry["quantity"] for entry in done),
+                "name": snapshot.get("name"),
+                "skippedItems": skipped,
+                "amendOrderId": result.get("amendOrderId"),  # de open bestelling die je aanpast (#367), anders None
+            }
+        )
 
     @app.post("/api/jumbo/list")
     async def jumbo_list_add():
@@ -2443,42 +2507,43 @@ def create_app() -> Quart:
 
     @app.get("/api/ah/auth/start")
     async def ah_auth_start():
-        return redirect(ah.login_url(), code=302)
+        response = redirect(ah.login_url(), code=302)
+        await ah_pending.start(response)  # vanaf nu mogen de terugkeeradressen en de inlogproxy, zie ah_pending.py
+        return response
+
+    def ah_restart_text() -> str:
+        return tr(
+            "Het koppelen is hier niet gestart of is verlopen. Klik in MealieShopper opnieuw op Inloggen bij Albert Heijn.",
+            "Linking was not started here or has expired. Click Log in to Albert Heijn in MealieShopper again.",
+        )
+
+    async def ah_code_received(redirect_uri: str | None) -> Any:
+        """AH stuurt de browser terug met een code: die telt alleen als deze browser het koppelen zelf begon, en maar een keer."""
+        error = request.args.get("error")
+        if error:
+            description = request.args.get("error_description") or error
+            return redirect(f"/?ah_error={quote_plus(description)}")
+
+        code = request.args.get("code")
+        if not code:
+            return redirect("/?ah_error=Geen+code+ontvangen")
+        if not await ah_pending.consume():
+            return redirect(f"/?ah_error={quote_plus(ah_restart_text())}")
+
+        try:
+            await ah.exchange_and_store_oauth_code(code, redirect_uri)
+            return redirect("/?ah_connected=1")
+        except Exception as exc:  # noqa: BLE001 - toon wat AH zegt
+            app.logger.exception("AH code exchange error")
+            return redirect(f"/?ah_error={quote_plus(f'Code inwisselen mislukt: {error_message.shown(exc)[:100]}'.rstrip(': '))}")
 
     @app.get("/api/ah/auth/callback")
     async def ah_auth_callback():
-        error = request.args.get("error")
-        if error:
-            description = request.args.get("error_description") or error
-            return redirect(f"/?ah_error={quote_plus(description)}")
-
-        code = request.args.get("code")
-        if not code:
-            return redirect("/?ah_error=Geen+code+ontvangen")
-
-        callback_url = await ah_callback_url()
-        try:
-            await ah.exchange_and_store_oauth_code(code, callback_url)
-            return redirect("/?ah_connected=1")
-        except Exception as exc:
-            return redirect(f"/?ah_error={quote_plus(f'Code inwisselen mislukt: {str(exc)[:100]}')}")
+        return await ah_code_received(await ah_callback_url())
 
     @app.get("/api/ah/auth/proxy/callback")
     async def ah_auth_proxy_callback():
-        error = request.args.get("error")
-        if error:
-            description = request.args.get("error_description") or error
-            return redirect(f"/?ah_error={quote_plus(description)}")
-
-        code = request.args.get("code")
-        if not code:
-            return redirect("/?ah_error=Geen+code+ontvangen")
-
-        try:
-            await ah.exchange_and_store_oauth_code(code)
-            return redirect("/?ah_connected=1")
-        except Exception as exc:
-            return redirect(f"/?ah_error={quote_plus(f'Code inwisselen mislukt: {str(exc)[:100]}')}")
+        return await ah_code_received(None)
 
     @app.route(
         "/api/ah/auth/proxy/<path:proxy_path>",
@@ -2490,6 +2555,8 @@ def create_app() -> Quart:
         methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     )
     async def ah_auth_proxy(proxy_path: str) -> Response | tuple[str, int]:
+        if not await ah_pending.active():  # de pagina's van AH staan hier alleen zolang de beheerder aan het koppelen is
+            return ah_restart_text(), 403
         target_url = f"{ah.AH_LOGIN_BASE}/{proxy_path}".rstrip("/")
         headers: dict[str, str] = {key: value for key, value in request.headers.items() if key.lower() not in AH_PROXY_DROPPED_HEADERS}
         cookie: str | None = _ah_proxy_cookie(request.headers.getlist("Cookie"))

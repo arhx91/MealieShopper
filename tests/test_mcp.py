@@ -231,9 +231,8 @@ class RegistrationTest(McpTestCase):
 
     async def test_the_number_of_clients_is_limited(self):
         with mock.patch.object(oauth, "MAX_CLIENTS", 2):
-            await self.register(), await self.register()
-            response = await self.client_for(self.app).post("/oauth/register", json={"redirect_uris": [REDIRECT]})
-            self.assertEqual(response.status_code, 503)
+            first, second, third = await self.register(), await self.register(), await self.register()
+            self.assertEqual([bool(await oauth.get_client(app)) for app in (first, second, third)], [False, True, True])
 
     async def test_a_full_registry_makes_room_by_dropping_unused_clients_but_never_used_ones(self):
         with mock.patch.object(oauth, "MAX_CLIENTS", 2):
@@ -246,6 +245,7 @@ class RegistrationTest(McpTestCase):
             await self.register()  # er is plek gemaakt
             self.assertIsNone(await oauth.get_client(unused))
             self.assertIsNotNone(await oauth.get_client(used))
+            await self.grant()  # nu hebben beide apps toestemming: er is geen plek te maken
             self.assertEqual((await self.client_for(self.app).post("/oauth/register", json={"redirect_uris": [REDIRECT]})).status_code, 503)
 
     async def test_stale_unused_clients_are_cleaned_up(self):
@@ -572,7 +572,7 @@ class LoginReturnTest(McpTestCase):
         self.assertIn("function continueAfterLogin", source)
         self.assertIn(r"/^\/oauth\/authorize\?/.test(next)", source)
         self.assertIn("window.location.replace(next)", source)
-        self.assertLess(source.index("if (continueAfterLogin())"), source.index("await loadCredentials();"))
+        self.assertLess(source.index("if (continueAfterLogin())"), source.index("const credentials = loadCredentials();"))
 
 
 class SettingsEffectTest(McpTestCase):
@@ -706,6 +706,7 @@ class ProtocolTest(McpTestCase):
                 "list_jumbo_lists",
                 "list_jumbo_orders",
                 "get_jumbo_order",
+                "list_jumbo_open_orders",
                 "search_jumbo_recipes",
                 "list_jumbo_recipe_lists",
                 "get_jumbo_recipe_list",

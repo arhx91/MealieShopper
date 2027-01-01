@@ -15,7 +15,7 @@ from urllib.parse import urlparse
 
 import httpx
 
-from . import ah, auth, http_client, ingredients, jumbo, jumbo_recipes, nutrition
+from . import ah, auth, error_message, http_client, ingredients, jumbo, jumbo_recipes, nutrition, urls
 from .i18n import tr
 
 log = logging.getLogger(__name__)
@@ -74,6 +74,16 @@ def normalize_url(value: Any) -> str:
     if path.endswith("/api"):
         path = path[: -len("/api")]
     return f"{parsed.scheme}://{parsed.netloc}{path}"
+
+
+def plain_public_url(url: str) -> bool:
+    """Een http-adres buiten het eigen netwerk: het token gaat dan leesbaar over het internet. Alleen voor de melding bij de
+    koppeling. Op je eigen netwerk (een IP-adres, `mealie`, `.local`) is http gewoon goed."""
+    try:
+        parsed = urlparse(url)
+        return parsed.scheme == "http" and bool(parsed.hostname) and not urls.private_host(str(parsed.hostname))
+    except ValueError:
+        return False
 
 
 _db_warned = False
@@ -198,6 +208,7 @@ async def status(verify: bool = False) -> dict[str, Any]:
         "configured": bool(url and token),
         "url": url,
         "source": source,
+        "plainPublicUrl": plain_public_url(url),
     }
     if verify and result["configured"]:
         result["verified"] = True
@@ -249,7 +260,8 @@ async def import_via_url(url: str) -> str:
 async def import_via_html(url: str) -> str:
     # Een eigen sessie, niet de gedeelde client: zet de site bij een doorverwijzing een cookie (toestemming, een
     # cookiecontrole), dan gaat die mee naar de volgende stap. Na deze ene pagina sluit de sessie met haar cookies.
-    async with http_client.session("mealie-page", headers=BROWSER_HEADERS, timeout=60, follow_redirects=True) as page:
+    # `public_only`: het adres en elke doorverwijzing wijzen naar het internet, niet naar het eigen netwerk (urls.py).
+    async with http_client.session("mealie-page", headers=BROWSER_HEADERS, timeout=60, follow_redirects=True, public_only=True) as page:
         page_response = await page.get(url)
     if page_response.status_code >= 400:
         raise RuntimeError(f"Kon de pagina niet ophalen ({page_response.status_code})")
@@ -334,7 +346,7 @@ async def import_from_url(url: str) -> str:
         try:
             return await import_via_jsonld(url, await ah.get_recipe_jsonld(recipe_id))
         except Exception as exc:  # noqa: BLE001 - val terug op de pagina-import
-            errors.append(f"AH-API: {exc}")
+            errors.append(f"AH-API: {error_message.shown(exc)}")
 
     # Jumbo-recepten ook via de API: jumbo.com weert servers, en zo komen ingrediënten en bereiding zeker mee.
     jumbo_id = jumbo_recipes.recipe_id_from_url(url)
@@ -343,16 +355,16 @@ async def import_from_url(url: str) -> str:
             recipe = await jumbo_recipes.get_recipe(jumbo_id)
             return await import_via_jsonld(jumbo_recipes.source_url(recipe), jumbo_recipes.jsonld(recipe))
         except Exception as exc:  # noqa: BLE001 - val terug op de pagina-import
-            errors.append(f"Jumbo-API: {exc}")
+            errors.append(f"Jumbo-API: {error_message.shown(exc)}")
 
     try:
         return await import_via_url(url)
     except Exception as exc:  # noqa: BLE001
-        errors.append(f"Mealie: {exc}")
+        errors.append(f"Mealie: {error_message.shown(exc)}")
     try:
         return await import_via_html(url)
     except Exception as exc:  # noqa: BLE001
-        errors.append(f"pagina: {exc}")
+        errors.append(f"pagina: {error_message.shown(exc)}")
     raise RuntimeError("; ".join(errors))
 
 
@@ -797,6 +809,24 @@ async def public_url() -> str:
     return await mealie_url()
 
 
+async def week_start_hint() -> int | None:
+    """De eerste dag van de week voor de startpagina (`data-week-start`), zonder Mealie te vragen: de vaste dag van de beheerder,
+    anders wat `first_day_of_week` al van Mealie hoorde (ook als die tien minuten om zijn), en zonder Mealie maandag, zoals
+    `week_start`. None zolang Mealie gekoppeld is maar nog niet antwoordde: dan wacht de pagina op /api/mealie/status, dat het
+    onthoudt. Een vers browserprofiel hoeft zo geen ronde op die status te wachten voordat het de aanbiedingen vraagt (17-11-2026).
+    De client controleert de dag nog met /api/mealie/status."""
+    setting: str = await week_start_setting()
+    if setting:
+        return int(setting)
+    base, _token = await _endpoint()
+    if not base:
+        return WEEK_START_DEFAULT
+    cached: tuple[float, int | None] | None = _week_start_cache.get(base)
+    if cached is None:
+        return None
+    return cached[1] if cached[1] is not None else WEEK_START_DEFAULT
+
+
 async def recipe_page_url(slug: str) -> str:
     """Het adres van een recept in Mealie: /g/<groep>/r/<recept>, of het oude /recipe/<recept> als de groep onbekend is."""
     base = await public_url()
@@ -836,7 +866,8 @@ async def get_recipe(slug: str) -> dict[str, Any]:
     # Regels die Mealie niet analyseerde ("1" + "200 ml melk") krijgen aantal, eenheid en ingrediënt.
     recipe = ingredients.normalize_recipe(await _fetch_recipe(slug))
     await recipe_nutrition.remember(recipe)  # elk opgehaald recept houdt de calorieën bij, om op te kunnen zoeken
-    return recipe
+    # Pas na `remember`: het dieetfilter rekent met de weergave van Mealie zelf.
+    return ingredients.separate_notes(recipe)
 
 
 def _image_path(recipe: dict[str, Any] | None) -> str | None:
@@ -890,7 +921,7 @@ async def get_meal_plan_with_recipes(start_date: str, end_date: str) -> list[dic
         enriched["nutritionTotal"] = nutrition.items(total) if total else None
         enriched["imageUrl"] = _image_path(detail) or _image_path(recipe)
         # Voor het recept in een venster (een tik op de maaltijd): de bereidingstijd en de link naar het recept in Mealie.
-        enriched["recipeMinutes"] = _minutes(detail.get("totalTime")) if detail else None
+        enriched["recipeMinutes"] = recipe_minutes(detail) if detail else None
         enriched["recipeUrl"] = await recipe_page_url(recipe["slug"]) if recipe.get("slug") else None
         result.append(enriched)
     return result
@@ -1192,12 +1223,22 @@ def _minutes(value: Any) -> int | None:
     return (int(text) or None) if text.isdigit() else None
 
 
+def _seconds_to_minutes(value: Any) -> int | None:
+    """Minuten uit een gestructureerd secondeveld van Mealie v3.30+ (`totalTimeSeconds`); None bij 0 of geen getal."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
+        return None
+    return max(1, round(value / 60))
+
+
 def recipe_minutes(recipe: dict[str, Any]) -> int | None:
     """De bereidingstijd in minuten: de totale tijd, of anders de voorbereiding plus de kook- of oventijd (issue #322)."""
-    total = _minutes(recipe.get("totalTime"))
+    total = _seconds_to_minutes(recipe.get("totalTimeSeconds")) or _minutes(recipe.get("totalTime"))
     if total:
         return total
-    parts = [_minutes(recipe.get("prepTime")), _minutes(recipe.get("cookTime")) or _minutes(recipe.get("performTime"))]
+    parts = [
+        _seconds_to_minutes(recipe.get("prepTimeSeconds")) or _minutes(recipe.get("prepTime")),
+        _seconds_to_minutes(recipe.get("performTimeSeconds")) or _minutes(recipe.get("cookTime")) or _minutes(recipe.get("performTime")),
+    ]
     return sum(part for part in parts if part) or None
 
 

@@ -2,6 +2,322 @@
 
 Elke release heeft hier een eigen kopje `## vX.Y.Z` en wordt bij het mergen naar `main` automatisch een GitHub release (zie [Releases](#releases)). De tekst onder het kopje is de release-tekst op GitHub; een stabiele release krijgt de teksten van alle versies sinds de vorige stabiele release.
 
+## v4.35.2
+
+*English summary: Tighter rules for signing in, linking and the container. Failed sign-in attempts by others no longer hold up a browser you signed in on before. A new installation that is set up from a public address asks for a setup code from the server log. Adding a way to sign in asks for confirmation if you signed in more than ten minutes ago, and deleting a passkey signs out your other devices. Forwarded headers only count from a trusted proxy (every private address by default). Recipe links are only fetched from the internet, unless you allow your own network. The container runs as an ordinary user (PUID/PGID). HTTPS can be made mandatory, and you can choose which pages may embed the app. We advise everyone to update. If your reverse proxy connects from a public address, set `MEALIESHOPPER_TRUSTED_PROXIES` first.*
+
+### Let op bij het bijwerken naar 4.35.2
+
+- **De container draait als gewone gebruiker.** Bij de eerste start krijgen de bestanden in de data-map een andere eigenaar: de eigenaar die de map al heeft, of `99:100` als die van root is. Kiezen kan met `PUID` en `PGID`; `PUID=0` houdt root. Lukt het wisselen niet, dan start de server zoals voorheen, met een regel in het log.
+- **Staat je reverse proxy op een openbaar adres**, zet dat dan in `MEALIESHOPPER_TRUSTED_PROXIES`. Een proxy op je eigen netwerk of in Docker werkt zonder instelling.
+- **Importeer je recepten van een site op je eigen netwerk**, zet dan `MEALIESHOPPER_ALLOW_LOCAL_IMPORTS=true`. Je gekoppelde Mealie mag gewoon op je eigen netwerk staan.
+
+### Beveiliging in 4.35.2
+
+- **Inloggen.** Mislukte pogingen van een ander houden een browser waarop je eerder inlogde niet meer op. Elke passkey-poging staat op zichzelf.
+- **Een inlogmanier toevoegen vraagt een bevestiging** als je langer dan tien minuten geleden inlogde. Een passkey verwijderen logt je andere apparaten en AI-apps uit.
+- **De eerste start.** Stel je een nieuwe installatie in vanaf een openbaar adres, dan vraagt de app de installatiecode uit het log van de server. Vanaf je eigen netwerk verandert er niets.
+- **AI-apps en OIDC.** Aanmelden is per adres begrensd, en een volle lijst maakt plaats door de oudste ongebruikte aanmelding te laten vallen.
+- **Recepten importeren** kijkt naar het adres achter de naam en naar elke doorverwijzing. Links uit recepten en winkels zijn alleen klikbaar als het een webadres is.
+- **Albert Heijn koppelen** begint altijd in de app. Een regel plakken werkt zoals altijd.
+- **Alleen HTTPS, als je dat wilt**, met `MEALIESHOPPER_REQUIRE_HTTPS=true`. Standaard uit; open je de app over http, dan staat er een korte melding bij het inloggen.
+- **Zelf bepalen welke pagina's de app inbedden** met `MEALIESHOPPER_FRAME_ANCESTORS`. Zonder die instelling verandert er niets voor je dashboard.
+- `secret.key` is alleen leesbaar voor de eigenaar. De handleiding beschrijft hoe je de sleutel buiten de data-map zet zonder opnieuw te koppelen.
+- Foutmeldingen over opslag en passkeys zijn algemener; de details staan in het log.
+- Bij het uitnodigen staat dat iedereen in het huishouden je koppelingen deelt.
+
+### Tests in 4.35.2
+
+- `tests/test_hardening_auth.py`, `tests/test_hardening_web.py` en `tests/test_hardening_deploy.py` (nieuw), en per onderdeel een test in `tests/test_reported_bugs.py`.
+
+## v4.35.1
+
+*English summary: A security improvement for passkeys. A passkey can now be registered only once, as WebAuthn prescribes. If a passkey is already registered, MealieShopper says so, and an invitation stays valid so you can choose a different one. Existing passkeys keep working. We advise everyone who signs in with passkeys to update.*
+
+### Beveiliging in 4.35.1
+
+- **Een passkey kan maar één keer worden geregistreerd**, zoals WebAuthn voorschrijft. Is een passkey al geregistreerd, dan meldt MealieShopper dat, en een uitnodiging blijft geldig zodat je een andere kunt kiezen. Het account van een uitnodiging en de passkey worden nu samen opgeslagen, dus allebei of geen van beide.
+- Bestaande passkeys blijven werken. We raden iedereen die met passkeys inlogt aan om bij te werken.
+
+### Tests in 4.35.1
+
+- `tests/test_auth.py`: een passkey-id wordt maar een keer geregistreerd, in het profiel en via een uitnodiging, ook bij twee registraties tegelijk. Verder de eerste passkey op een nieuwe installatie en een tweede passkey naast de eerste.
+- `tests/test_reported_bugs.py`: een passkey-id wordt maar een keer geregistreerd.
+
+## v4.35.0
+
+*English summary: The check list now searches the store in Dutch when an ingredient in Mealie has an English name. The stores are Dutch, so "bell pepper" and "bay leaf" found nothing at Jumbo and "whipping cream" gave clotted cream. MealieShopper already had a fixed list with English and Dutch ingredient names for the recipe suggestions; the check list now uses it too, for every store. Only a name that is translated completely is searched in Dutch, and if the store finds nothing, the English name is searched after all. The name in Mealie, on the shopping list and in the check list does not change, earlier choices stay, and what you type in a search field is searched literally. Dutch names are searched as before, and so are names that are normal in Dutch too, such as "bacon", "lime" and "noodles".*
+
+### Nieuw in 4.35.0
+
+Issue: [#371](https://github.com/helmerzNL/MealieShopper/issues/371). Pull request: [#372](https://github.com/helmerzNL/MealieShopper/pull/372).
+
+- **De controlelijst zoekt een Engelse naam uit Mealie in het Nederlands.** De winkels zijn Nederlands: "bell pepper" en "bay leaf" gaven bij Jumbo niets, en "whipping cream" gaf clotted cream. De vaste woordenlijst van de receptvoorstellen geldt nu ook voor de zoekopdracht van de controlelijst, bij elke winkel, ook met *Liever biologisch*. Er gaat niets naar een vertaaldienst.
+- Alleen een naam die helemaal vertaald is, wordt in het Nederlands gezocht: "ground cumin" blijft Engels en wordt geen "ground komijn". Vindt de winkel niets op de Nederlandse naam, dan zoekt MealieShopper alsnog op de Engelse.
+- De naam in Mealie, op de boodschappenlijst en in de controlelijst blijft zoals hij is, en wat je eerder koos, blijft bij die naam onthouden. Wat je zelf in een zoekveld typt, wordt letterlijk gezocht. Een Nederlandse naam wordt gezocht zoals voorheen, en ook een naam die in het Nederlands net zo gewoon is: "bacon", "lime", "noodles", "steak", "baguette" en "mayo". De receptvoorstellen vertalen die wel.
+- De woordenlijst kent nu ook "celery stick", "chicken thigh fillet", "peeled tomato" en "red chilli"; dat geldt ook voor de receptvoorstellen.
+
+### Tests in 4.35.0
+
+- `tests/test_cart_english.py` (nieuw): de winkel krijgt de Nederlandse naam en de regel houdt de Engelse, de terugval op de Engelse naam, een Nederlandse naam zonder resultaat wordt één keer gezocht, een getypte zoekterm blijft letterlijk, "bacon", "lime" en "noodles" gaan onveranderd naar de winkel, *Liever biologisch*, en een eerdere keuze onder de Engelse naam.
+- `tests/test_offer_translate.py`: de zoekterm voor de winkel, namen die half vertaald zouden zijn, namen die ook in het Nederlands gewoon zijn (en bij de receptvoorstellen wel vertaald worden), en Nederlandse namen die niet veranderen.
+
+## v4.34.4
+
+*English summary: Two fixes for reading a recipe. The ingredients under a step are now a list with one ingredient per line, instead of one run of text with loose dots that stuck to the words and wrapped onto lines of their own on a phone. And a recipe from Mealie now always has a comma between the ingredient and its note (`150 g cheddar, geraspt`). Mealie joins them with only a space, so the comma was there when you changed the servings, but not at the original servings.*
+
+### Opgelost in 4.34.4
+
+Issues: [#379](https://github.com/helmerzNL/MealieShopper/issues/379) en [#380](https://github.com/helmerzNL/MealieShopper/issues/380).
+
+- **Ingrediënten bij een stap staan onder elkaar.** Onder een bereidingsstap stonden de ingrediënten achter elkaar met losse punten ertussen. Die punten plakten aan de tekst en kwamen op een telefoon soms alleen op een regel. Het is nu een lijst met een ingrediënt per regel en een dunne lijn erboven. Een schermlezer leest hem ook als lijst.
+- **Altijd een komma tussen ingrediënt en notitie.** Mealie plakt de notitie met alleen een spatie achter het ingrediënt (`150 g cheddar geraspt`). MealieShopper zette er alleen een komma tussen als je de porties had aangepast. Nu staat hij er altijd, in het weekmenu, bij Recepten zoeken, in de boodschappenlijst en voor je AI-assistent. Een notitie die met een haakje begint, krijgt geen komma (`400 g tomaten (cherry) uit blik`), ook niet bij andere porties. De aantallen blijven zoals Mealie ze toont.
+
+### Tests in 4.34.4
+
+- `tests/test_reported_bugs.py`: de ingrediënten bij een stap zijn losse regels zonder scheidingstekens, en een recept uit Mealie heeft bij de gewone porties dezelfde komma als bij andere porties, zowel in het weekmenu als bij Recepten zoeken. Het dieetfilter krijgt nog steeds de weergave van Mealie zelf.
+
+## v4.34.3
+
+*English summary: On installations that sync store orders (such as AH or Picnic) without ever having imported email order confirmations, the `imported_purchases` table does not exist yet. `shared_price_dirty._accounts_moved()` queried `imported_purchases` without checking if the table exists, causing `shared_price_dirty.refresh()` to fail with `no such table: imported_purchases` and leaving pending rows stuck in `shared_price_dirty`. It now checks `prices._tables(conn)` first and returns `False` when the table is absent.*
+
+### Opgelost in 4.34.3
+
+Issue: [#377](https://github.com/helmerzNL/MealieShopper/issues/377).
+
+- **Leesmodel voor prijsgeschiedenis zonder `imported_purchases`.** Op installaties met gekoppelde bestellingen (zoals AH of Picnic) waarop nooit e-mailbevestigingen zijn geïmporteerd, bestaat de tabel `imported_purchases` niet. `shared_price_dirty._accounts_moved()` controleert nu eerst via `prices._tables(conn)` of die tabel bestaat, zodat `shared_price_dirty.refresh()` niet meer faalt met `no such table: imported_purchases` en de rijen in `shared_price_dirty` weer gewoon leeglopen.
+
+### Tests in 4.34.3
+
+- `tests/test_reported_bugs.py`: een herhaalde synchronisatie van een AH-bestelling zonder tabel `imported_purchases` verwerkt de `accounts`-rij in `shared_price_dirty` zonder fouten en laat het leesmodel weer `ready` achter. De test faalt op 4.34.2.
+
+## v4.34.2
+
+*English summary: In Dutch recipes, `gehakt` and `gehakte` often mean chopped herbs, garlic, nuts or vegetables rather than minced meat. `recipe_diet` no longer classifies `gehakte`, chopping phrases such as `grof gehakt`, `fijn gehakt`, `, gehakt` or `(gehakt)`, `gehaktkruiden`, or a `gehakt` chopping note on a parsed Mealie food as meat (`Vlees`), while keeping minced meat (`300 g gehakt`, `rundergehakt`, `half-om-half gehakt`, `gehaktmix`, `gehaktschnitzel`, `gehaktballetjes`) and the full `display`/`originalText` of linked ingredients intact. Existing cached recipes recompute `derived` once after upgrading so previously added `Vlees` tags are cleaned up automatically.*
+
+### Opgelost in 4.34.2
+
+Issue: [#374](https://github.com/helmerzNL/MealieShopper/issues/374).
+
+- **Snijwijze "gehakt" en "gehakte" bij het dieetfilter.** In Nederlandse recepten staat `gehakt` of `gehakte` vaak als snijwijze bij kruiden, knoflook, noten of groente (`10 g verse koriander, grof gehakt`, `2 el gehakte peterselie`, of een losse notitie `gehakt` bij een Mealie-ingrediënt). `recipe_diet` onderscheidt die snijwijzen en `gehaktkruiden` nu van vleesgehakt, terwijl echt gehakt (ook `gehaktmix`, `gehaktschnitzel` en `half-om-half` met notitie `gehakt`) en de rest van `display` en `originalText` bij gekoppelde ingrediënten (zoals `1 runderbouillonblokje`) gewoon blijven meetellen.
+- **Eenmalige herberekening na de update.** Bestaande recepten in de cache krijgen via `derived_version` eenmalig een nieuwe `derived`-berekening bij de eerstvolgende ronde of zoekopdracht, zonder dat ze in Mealie hoeven te wijzigen. Een eerder door MealieShopper gezette tag `Vlees` die niet meer klopt, wordt daarbij automatisch weggehaald.
+
+### Tests in 4.34.2
+
+- `tests/test_reported_bugs.py`: snijwijzen met `gehakt(e)` en `gehaktkruiden` blijven veganistisch, echt gehakt (waaronder `gehaktmix`, `gehaktschnitzel` en `half-om-half` met notitie `gehakt`) blijft `vlees`, `display` en `originalText` van gekoppelde ingrediënten blijven meetellen (`1 runderbouillonblokje`), en bestaande cache-rijen van vóór deze versie herberekenen `derived` één keer en ruimen de tag `Vlees` op.
+
+## v4.34.1
+
+*English summary: Mealie v3.30 and newer store recipe durations from the duration picker in structured second fields (`totalTimeSeconds`, `prepTimeSeconds`, `performTimeSeconds`) while leaving the legacy text fields (`totalTime`, `prepTime`, `performTime`) empty. MealieShopper now reads those second fields first on recipe cards, in the week menu modal, in the cooking-time filter, and in MCP tools, falling back to the text fields when no second fields are set.*
+
+### Opgelost in 4.34.1
+
+Issue: [#373](https://github.com/helmerzNL/MealieShopper/issues/373).
+
+- **Bereidingstijd uit Mealie v3.30+ (`totalTimeSeconds`).** Mealie vult bij gebruik van de tijdkiezer de secondevelden `totalTimeSeconds`, `prepTimeSeconds` en `performTimeSeconds` in en laat de tekstvelden `totalTime`, `prepTime` en `performTime` leeg. `mealie.recipe_minutes()` en `mealie.get_meal_plan_with_recipes()` rekenen nu eerst die secondevelden om naar minuten en vallen terug op de bestaande tekstvelden als er geen seconden zijn ingevuld.
+
+## v4.34.0
+
+*English summary: MealieShopper can now add to an open Jumbo order. Jumbo has a second basket for an order you are changing (the "Aanpassen" button on jumbo.com). MealieShopper always sent products to the regular basket, so while you were changing an order they ended up in a new order and the open order stayed as it was. Now the app first asks Jumbo which basket is active, and products from the week menu, a list or an offer go into the order you are changing; the message after adding names the order. The Jumbo basket in the Basket tab says which order you are changing and lists your open orders (placed, not yet delivered), fetched live, with a **Change** button that loads an order into the basket, just like on jumbo.com. Saving the change, or leaving the order as it was, happens on jumbo.com; MealieShopper never saves a change, reserves a delivery slot or places an order. Weight products (SKUs ending in KGR) showed with quantity 1 in the Jumbo basket because Jumbo gives their quantity as 10.0; they now show their real quantity. For AI assistants there is a read-only tool `list_jumbo_open_orders`. The Jumbo explorer shows which basket is active and whether the open orders load. The GraphQL operations come from jumbo.com's own JavaScript, found by the reporter of #367; MealieShopper could not be tested against a live Jumbo account, so if Jumbo does not know a new field, every query falls back to the one used before this version.*
+
+### Nieuw in 4.34.0
+
+Issue: [#367](https://github.com/helmerzNL/MealieShopper/issues/367) (met de aanroepen die de melder in de JavaScript van jumbo.com vond). Pull request: [#368](https://github.com/helmerzNL/MealieShopper/pull/368).
+
+- **Producten gaan naar de open bestelling die je aanpast.** Jumbo heeft naast het gewone mandje een aanpasmandje (`AMENDORDER`) voor een open bestelling die je aanpast, met de knop *Aanpassen* op jumbo.com. MealieShopper stuurde altijd naar het gewone mandje (`ECOMMERCE`): liep er een aanpassing, dan kwamen de producten in een nieuwe bestelling en bleef de open bestelling zoals hij was. Nu vraagt MealieShopper eerst welk mandje actief is. Pas je een bestelling aan, dan gaan de producten uit het weekmenu, een lijstje of een aanbieding naar die bestelling, en de melding na het toevoegen noemt het nummer. Zegt Jumbo dat de producten in een ander mandje kwamen dan gevraagd, dan stopt het toevoegen met een uitleg, in plaats van ze per product opnieuw (verkeerd) toe te voegen.
+- **Je open bestellingen in het tabblad Mandje.** Onder het Jumbo-mandje staan je open bestellingen (geplaatst, nog niet bezorgd), live opgehaald met dezelfde opgeslagen aanvraag als *Bestellingen*, met datum, bezorgen of ophalen en het totaal. Ze komen niet in de lokale kopie, want ze veranderen nog. Pas je een bestelling aan, dan staat bovenaan het mandje welke.
+- **De knop Aanpassen.** Bij een open bestelling laadt **Aanpassen** die bestelling in je Jumbo-mandje (`createAmendOrderBasket`), net als op jumbo.com. Daarna gaat wat je via MealieShopper toevoegt naar die bestelling. Je past één bestelling tegelijk aan; een bestelling die niet (meer) open staat, weigert MealieShopper met een uitleg.
+- **Opslaan blijft op jumbo.com.** De aanpassing opslaan, of de bestelling zo laten, doe je zelf op jumbo.com; tot dan blijft de bestelling zoals hij was. MealieShopper slaat geen aanpassing op, reserveert geen bezorgmoment en plaatst geen bestelling.
+- **MCP:** de tool `list_jumbo_open_orders` toont je open Jumbo-bestellingen (alleen lezen). `get_jumbo_basket` zegt nu ook welk mandje actief is (`basketType`, `amendOrderId`).
+- **Verkenner:** **Jumbo-routes verkennen** toont welk soort mandje actief is, of de query met `type` en `orderId` werkt, en of de open bestellingen te laden zijn (zonder bestelnummers).
+- Kent Jumbo de nieuwe velden `type` en `orderId` niet (meer), dan valt elke query terug op de vorm van vóór deze versie en werkt het mandje zoals eerst.
+
+### Opgelost in 4.34.0
+
+- **Gewichtsartikelen staan met hun echte aantal in het Jumbo-mandje.** Jumbo geeft het aantal van een gewichtsartikel (SKU op `KGR`) als kommagetal (`10.0`). Het mandje toonde dan aantal 1, met de prijs van één.
+
+### Tests in 4.34.0
+
+- `tests/test_jumbo.py`: het soort mandje en het bestelnummer (ook als getal `1234567890.0`), de terugval als Jumbo `type` niet kent, producten naar het aanpasmandje, stoppen zonder opnieuw proberen als ze in een ander mandje komen, de open bestellingen (`statusCategory: "OPEN"`, zonder geannuleerde) en het starten van een aanpassing: dezelfde bestelling vraagt niets, een tweede bestelling en een bestelling die niet open staat worden geweigerd, een fout toont alleen Jumbo's foutcode. Een test controleert dat `saveAmendOrderBasket`, `emptyBasket`, `orderCreate` en het reserveren van een bezorgmoment niet in de code staan. Ook de nieuwe routes.
+- `tests/test_jumbo_basket_js.py` (nieuw): het Jumbo-mandje in Node, met de melding over de aanpassing, de open bestellingen en de knop Aanpassen.
+- `tests/test_reported_bugs.py`: producten gaan naar de bestelling die je aanpast, en een gewichtsartikel houdt zijn aantal. Beide falen op 4.33.9.
+- `tests/test_jumbo_orders.py`, `tests/test_jumbo_lists.py`, `tests/test_mcp.py`: de verkenner, het lijstje naar het mandje en de MCP-tool.
+
+## v4.33.9
+
+*English summary: The basket check no longer proposes a product that only matches the word "blokjes". For "2 blokjes diepvriesgember" and "2 blokjes diepvriesknoflook" Albert Heijn's suggestion was "Meester & Zn. Gerookte spekreepjes" for both lines. Mealie had not analysed those lines, and MealieShopper did not know "blokjes" as a unit, so the ingredient became "blokjes diepvriesgember". Albert Heijn does not know "diepvriesgember" and searched on "blokjes" alone, which gives bacon and ham cubes and stock cubes. "blokje" and "blokjes" are now units, like "plakjes" and "teentjes", and the store is searched for the ingredient itself. Where the store does not know that name, as Albert Heijn does not know "diepvriesgember", the line shows as not found with the search field, at the top of the check list, instead of with a wrong product. In the cook view "2 blokjes" is now bold like other amounts. A recipe that was imported through MealieShopper before this version keeps the ingredient "blokjes diepvriesgember" in Mealie; fix that line in Mealie or pick the right product once with "Change" in the check list; the app remembers that choice.*
+
+### Opgelost in 4.33.9
+
+Issue: [#365](https://github.com/helmerzNL/MealieShopper/issues/365).
+
+- **"blokjes" is een eenheid.** Bij "2 blokjes diepvriesgember" en "2 blokjes diepvriesknoflook" stelde de controlelijst bij AH voor allebei "Meester & Zn. Gerookte spekreepjes" voor. Mealie had de regels niet geanalyseerd, en MealieShopper kende "blokjes" niet als eenheid: het ingrediënt werd "blokjes diepvriesgember". AH kent "diepvriesgember" niet (nul resultaten) en zocht daardoor alleen op "blokjes": spek- en hamblokjes en bouillonblokjes. Nu zijn "blokje" en "blokjes" eenheden, zoals "plakjes" en "teentjes", en zoekt de winkel op het ingrediënt zelf.
+- Kent de winkel die naam niet, zoals AH "diepvriesgember", dan staat de regel als niet gevonden bovenaan de controlelijst, met het zoekveld erbij, in plaats van met een verkeerd product.
+- In de kookweergave staat "2 blokjes" nu vet, zoals andere hoeveelheden.
+- Een recept dat vóór deze versie via MealieShopper is geïmporteerd, heeft in Mealie het ingrediënt "blokjes diepvriesgember" gekregen. Pas die regel in Mealie aan, of kies in de controlelijst één keer zelf het juiste product met *Wijzig*; de app onthoudt die keuze.
+
+### Tests in 4.33.9
+
+- `tests/test_reported_bugs.py`: een recept met de regels uit de melding ("2 blokjes diepvriesgember", "2 blokjes diepvriesknoflook") en "1 blokje pure chocolade", gelezen via `mealie.get_recipe`. Het ingrediënt is de naam zonder "blokjes", de eenheid is "blokjes" en de regel op de boodschappenlijst blijft hetzelfde. De test faalt op 4.33.8.
+
+## v4.33.8
+
+*English summary: The Picnic link check no longer reports routes that Picnic does not have. After linking, "Check link" showed "29 of 34 routes work" (31 of 36 for the owner). The five that failed all answered 404 because they never existed: three guessed offers pages (`deals-page-root`, `promotions-page-root`, `promotions-page`) and the community routes `/lists` and `/my_store`. The link itself worked. The offers now start on the page that really holds the promotions, `promo-page-root` (opened by the *Deals of the week* heading on Discover), and the daily sync no longer asks the three guessed pages first. The explorer also reads the `nl.picnic-supermarkt://` links that the cards under *Deals* use, so the offers links of the home page are no longer empty, and it shows the fields of a recipe part on the recipe details page instead of an empty list. Linking, the basket, favorites and recipes are unchanged.*
+
+### Opgelost in 4.33.8
+
+Issue: [#362](https://github.com/helmerzNL/MealieShopper/issues/362) (reactie van 7 december 2026).
+
+- **Koppeling controleren meldt geen routes meer die Picnic niet heeft.** Na het koppelen stond er "29 van 34 routes werken", en bij de eigenaar "31 van 36". De vijf die faalden gaven alle vijf 404, omdat Picnic ze niet heeft: drie gokken voor een aanbiedingenpagina (`deals-page-root`, `promotions-page-root` en `promotions-page`) en de routes `/lists` en `/my_store` uit de community-libraries. De koppeling zelf werkte; het rapport vroeg alleen naar routes die niet bestaan. Die staan er niet meer in.
+- **De aanbiedingen beginnen op de pagina van de acties.** Het rapport liet zien waar Picnic ze wel heeft: `promo-page-root`, die de kop *Acties van de week* op Ontdek opent (bij de eigenaar 175 producten, waarvan 169 met een kortingteken). Daar begint de ronde nu mee, met de actiepagina's waar die naar verwijst; de startpagina is alleen nog de laatste redding. De ronde vraagt de drie gokpagina's niet meer: drie verzoeken met een 404 minder bij elke synchronisatie.
+- **De verkenner leest ook de verwijzingen van de kaarten onder *Acties*.** Die staan als `nl.picnic-supermarkt://store/page;id=...`, en het rapport kende alleen `picnic://`, waardoor "verwijzingen over aanbiedingen" op de startpagina leeg bleef. Een pagina die al een eigen regel in het rapport heeft, komt er niet nog een keer in als gevolgde verwijzing. Bij de receptdetails toonde het rapport een lege lijst voor de onderdelen van een receptonderdeel; nu kijkt het naar het eerste onderdeel met opmaak.
+- Geen wijziging aan koppelen, het mandje, de favorieten of de recepten. De handleiding (NL en EN) noemt nu de pagina van de acties als bron van de Picnic-aanbiedingen.
+
+### Tests in 4.33.8
+
+- `tests/test_reported_bugs.py`: een Picnic zoals in het rapport van 7 december 2026. Elke route die het rapport vraagt werkt, de vijf routes worden niet meer gevraagd, de aanbiedingen beginnen op `promo-page-root`, en de verwijzing van de startpagina naar die pagina staat in het rapport. De tests falen op 4.33.7, met precies die vijf routes.
+- `tests/test_picnic_explore.py`, `tests/test_picnic.py` en `tests/test_offers_stores.py`: een mislukte probe is nu `/suggest`, en de aanbiedingenpagina heet `promo-page-root`.
+
+## v4.33.7
+
+*English summary: Linking Picnic failed for every installation with a bare 403 page, whatever the network. Picnic now refuses the fixed device id that every MealieShopper installation sent. Each installation now creates its own random device id on the first Picnic request and keeps it; it stays with the installation and is not part of a backup. The message for a bare 403 no longer blames only the network. `connectors.js` now loads after `shopping.js`, which makes the `beta` test run pass again without changing behavior.*
+
+### Opgelost in 4.33.7
+
+Issue: [#362](https://github.com/helmerzNL/MealieShopper/issues/362).
+
+- **Picnic koppelen lukt weer.** Elke installatie stuurde Picnic hetzelfde vaste apparaat-id (`x-picnic-did`), en dat weigert Picnic sinds kort met een kale 403-pagina, vanaf elk netwerk. Nu maakt elke installatie bij de eerste aanvraag aan Picnic een eigen, willekeurig id van 16 tekens, zoals de Picnic-app dat doet, en houdt dat daarna vast, ook na een herstart of ontkoppelen. Het hoort bij de installatie en gaat niet mee in de back-up.
+- **Een duidelijkere melding bij een 403 van Picnic.** De melding gaf alleen het netwerk de schuld. Nu noemt hij ook dat Picnic de manier van aanmelden niet meer kan herkennen, en dat je dan kijkt of er een nieuwere versie van MealieShopper is.
+- Een test in `tests/test_reported_bugs.py` bewaakt dat het vaste id niet terugkomt.
+- **De tests van `beta` slagen weer.** Sinds 4.33.6 stond `connectors.js` tussen `app.js` en `shopping.js`, en `tests/test_shopping_js.py` eist dat `shopping.js` direct na `app.js` laadt. `connectors.js` laadt nu na `shopping.js`; de app roept het pas na het laden van de pagina aan, dus er verandert niets aan de werking.
+
+## v4.33.6
+
+*English summary: Detected supermarket connector failures now appear in a persistent web banner for all signed-in users. One banner per store names the problem and suggests relinking or retrying later. It covers requests and offer synchronization, including background runs, without exposing upstream responses or account data. Repeated failures do not repeat the banner; successful requests to the affected part remove it, and public AH requests do not hide expired account links. No push notifications or extra health probes are sent.*
+
+### Nieuw in 4.33.6
+
+Issue: [#354](https://github.com/helmerzNL/MealieShopper/issues/354).
+
+- **Zichtbare supermarktstoringen op alle schermen.** Een blijvende webmelding noemt de winkel en geeft een begrijpelijke herstelactie: opnieuw koppelen bij een geweigerde login, of later opnieuw proberen bij een onbereikbare supermarkt of mislukte aanvraag. Ook fouten in de dagelijkse aanbiedingenronde van AH, Picnic, Jumbo, Crisp, Lidl en Aldi worden zichtbaar.
+- **Geen stroom identieke meldingen.** Per winkel staat hooguit een melding. De status wordt na winkelacties en iedere 30 seconden in een zichtbaar tabblad opgehaald; de controle doet zelf geen extra verzoeken aan de supermarkt. Herstel van het getroffen onderdeel verwijdert de melding. Openbare AH-data verbergt geen verlopen accountkoppeling; ontkoppelen ruimt alleen accountmeldingen op.
+- Nederlandse en Engelse teksten en handleidingen zijn bijgewerkt. De status bevat alleen de winkel en veilige foutcategorieen, geen antwoorden, tokens of persoonsgegevens, en is alleen met de bestaande app-toegang bereikbaar. Na een herstart wordt een storing bij de volgende mislukte actie opnieuw vastgesteld. Er worden geen pushberichten verstuurd.
+
+## v4.33.5
+
+*English summary: The cold-offers and bulk shared-price volume checks now use production's startup GC freeze too. The bulk-write check waits for the existing background drain before asserting that the read model is ready, and measures that drain with the same 100 ms event-loop guard. Requests still re-index at most 2048 products themselves; no application behavior or limits change.*
+
+### Opgelost in 4.33.5
+
+- **Ook koude aanbiedingen worden gemeten met de GC-opzet van productie.** Na de eerste reparatie in [#359](https://github.com/helmerzNL/MealieShopper/pull/359) slaagde de promotiecheck van [#358](https://github.com/helmerzNL/MealieShopper/pull/358), maar een andere beta-run vond dezelfde GC-stilstand bij het koud openen van AH. Deze volumetest gebruikt nu ook de bestaande opzet die de objecten van de start bevriest en ze na het afsluiten weer loslaat.
+- **De volumetest voor veel gewijzigde gedeelde prijzen wacht op het achtergrondwerk.** Een aanvraag werkt hooguit 2048 producten zelf bij; de rest gaat al sinds 4.32.0 op de achtergrond. De test keek soms of het leesmodel klaar was voordat die taak klaar was. Nu wacht hij met de bestaande `shared_price_dirty.drained`-helper, binnen dezelfde stilstandsmeting, en controleert daarna nog steeds dat het model klaar is en geen wijzigingen meer wachten. Ook deze test start met de GC-opzet van productie.
+- Geen wijziging aan de app, de grens van 2048 producten, de drie meetpogingen of de stilstandsgrenzen van 250 ms en 100 ms.
+
+## v4.33.4
+
+*English summary: Promotion CI now collects dead cycles from previous test apps before the next test starts its event loop. The offers-sync volume test uses the same startup GC freeze as production and the existing nightly tests, then unfreezes after shutdown. Automatic garbage collection remains enabled during requests; the 250 ms ordinary-CI and 100 ms volume limits are unchanged. No application or authentication behavior changes.*
+
+### Opgelost in 4.33.4
+
+- **Testapps van eerdere tests worden vooraf opgeruimd.** Bij de promotie in [#358](https://github.com/helmerzNL/MealieShopper/pull/358) vielen volle GC-rondes tijdens een receptaanvraag en het lezen van een back-up. De suite maakt duizenden apps en mocks in een proces, anders dan productie. Een synchrone fixture ruimt hun dode cycli op voordat de volgende test zijn event loop start; levende objecten blijven behouden en automatische GC blijft tijdens de test aan.
+- **De volumetest voor aanbiedingen synchroniseren start zoals productie.** De test gebruikt nu de bestaande `frozen_like_production`-opzet, net als de nachtelijke run: alleen de objecten van de start worden bevroren, voordat de synchronisatie begint, en na het afsluiten weer losgelaten. De bestaande inhoudscontroles, drie pogingen en grens van 100 ms blijven gelijk. Ook de grens van 250 ms voor gewone CI-tests is niet verhoogd.
+- Een regressietest bij de melding van 5 december 2026 bewaakt dat dode testcycli worden opgeruimd zonder levende objecten weg te halen of de GC uit te schakelen. Geen wijziging aan de app, OIDC of andere koppelingen.
+
+## v4.33.3
+
+*English summary: The OIDC sign-in button sits in its own full-width block below local sign-in and passkeys, with the existing 16 px form spacing. The existing administrator setting for the button's provider name is reused; saved settings still override OIDC_PROVIDER_NAME, and the name is rendered as plain text. No authentication rules change.*
+
+### Opgelost in 4.33.3
+
+- **Duidelijke afstand onder de lokale inlogknoppen.** De OIDC-knop staat in een eigen blok over de volle breedte, met de bestaande formulierafstand van 16 px onder Inloggen/Passkey. Het bestaande 'of' scheidt alleen wachtwoord en passkey, zodat ook zonder passkey de afstand naar OIDC 16 px blijft. Bij uitgeschakelde OIDC of tijdens tweestapsverificatie verdwijnt ook dit blok, zonder lege tussenruimte.
+- **De bestaande naaminstelling blijft leidend.** Onder **Instellingen > Gebruikers > Inloggen via OIDC > Naam op de inlogknop** kiest de eigenaar de zichtbare providernaam (`providerName`). Geen tweede naamveld: opgeslagen instellingen blijven voorgaan op `OIDC_PROVIDER_NAME`, met `OIDC` als standaard en veilige tekstweergave.
+- Gerichte regressietests bewaken de knopgroep, lokale/passkey-login, tweestapsverificatie, Nederlandse en Engelse knopnamen en de configuratievoorrang. OIDC-implementatie uit [#355](https://github.com/helmerzNL/MealieShopper/pull/355) blijft ongewijzigd.
+
+## v4.33.2
+
+*English summary: Optional OIDC sign-in for Pocket ID, Authentik and Keycloak. The administrator configures the provider, encrypted write-only client secret, callback URL and optional required group under Settings > Users. Existing users link their own identity under Profile > Security after logging in locally; OIDC never creates accounts or grants administrator rights. Passwords and passkeys remain available for recovery. Based on DiscVault's Authorization Code + PKCE flow, with single-use browser-bound transactions and verified ID tokens.*
+
+### Nieuw in 4.33.2
+
+Issue: [#353](https://github.com/helmerzNL/MealieShopper/issues/353).
+
+- **Inloggen via OIDC**, naast het bestaande wachtwoord en passkeys. De beheerder stelt de provider in onder **Instellingen > Gebruikers**: issuer-URL, client-ID, client secret, naam op de inlogknop, publiek adres en eventueel een vereiste groep met een eigen claimnaam. De app controleert de discovery bij het inschakelen en bewaart het secret versleuteld zonder het terug te geven. `OIDC_*` in de omgeving blijft een beginwaarde; opgeslagen UI-instellingen gaan voor.
+- **Alleen bestaande, zelf gekoppelde accounts.** Elke gebruiker koppelt de eigen identiteit onder **Profiel > Beveiliging** na lokaal inloggen. Er is geen automatische registratie, koppeling op e-mailadres of toekenning van beheerdersrechten. De lokale rol blijft gelijk. Ontkoppelen, een account herstellen en verwijderen ruimen de koppeling en lopende pogingen op; lokaal wachtwoord/passkey blijft noodtoegang.
+- **De flow volgt DiscVault:** Authorization Code met PKCE S256, state, nonce, een HttpOnly browsercookie en een eenmalige databasepoging van vijf minuten. Authlib en joserfc controleren de handtekening, issuer, audience, vervaltijd, nonce, `azp` en waar aanwezig `at_hash`. Alleen asymmetrische handtekeningen en HTTPS zijn toegestaan (HTTP uitsluitend op loopback voor ontwikkeling). Een gewijzigde configuratie maakt lopende pogingen ongeldig. Providerfouten bevatten geen tokens of secrets.
+- OIDC-configuratie, identiteiten en lopende pogingen blijven buiten de in-app-back-up, net als andere app-inloggegevens. README, handleiding en voorbeeldomgeving zijn in beide talen bijgewerkt; herbruikbare richtlijnen en de projectkeuze staan in App-Guidance.
+
+### Tests in 4.33.2
+
+- `tests/test_oidc.py`: koppelen en herhaald inloggen, lokale rollen, geen registratie of e-mailkoppeling, PKCE, browserbinding, hergebruik, verlopen pogingen, sessiewijzigingen, ongeldige ID-tokens, groepscontrole, eigenaarinstellingen, secretopslag en lokale noodtoegang.
+- `tests/test_backup.py`: de nieuwe tabellen en OIDC-instellingen horen niet in de in-app-back-up.
+
+## v4.33.1
+
+*English summary: Marley Spoon recipes open and import again. Marley Spoon moved its site to Next.js: the recipe page no longer has the visitor token (`gon.api_token`) the app used to ask the API for the recipe, so every recipe ended in "Marley Spoon returned the recipe in an unknown format". The new page carries the recipe itself in its page data (`self.__next_f`), with the same fields as before; the app now reads it from there, in one request and without a token. Only the recipe with the requested slug or number counts. A page in the old shape still goes through the token. The cooking time now comes from the text on the page (`40-50 minutes` becomes 50). The menu was not affected.*
+
+### Opgelost in 4.33.1
+
+Issue: [#350](https://github.com/helmerzNL/MealieShopper/issues/350).
+
+- **Recepten van Marley Spoon openen en importeren weer.** Na de melding dat elk recept van Marley Spoon eindigde in "Marley Spoon gaf het recept in een onbekend formaat". Marley Spoon heeft zijn site omgezet naar Next.js. De receptpagina heeft het bezoekerstoken (`gon.api_token`) niet meer waarmee de app het recept bij de API opvroeg, maar geeft het recept zelf mee in de gegevens van de pagina (`self.__next_f`), met dezelfde velden als het antwoord van de API. De app leest het recept nu daaruit: één verzoek, zonder token. Alleen het recept met de slug of het nummer van het gevraagde recept telt; staat het er niet in, dan blijft het bij de nette melding en raadt de app niet. Een pagina in de oude vorm gaat nog via het token. Lange teksten, die Next.js in een eigen rij zet, komen er ook goed uit. Het lezen van de pagina (een halve megabyte) loopt buiten de event loop.
+- **De bereidingstijd komt uit de tekst op de pagina.** De nieuwe pagina geeft geen `duration` meer, alleen `40-50 minuten`; dat wordt 50, de bovengrens, net als op de kaarten van het menu.
+- Het menu van Marley Spoon werkte nog en is niet veranderd. De handleiding (Nederlands en Engels) en `docs/onderzoek-marleyspoon.md` beschrijven de nieuwe bron.
+
+### Tests in 4.33.1
+
+- `tests/test_marleyspoon.py`: het recept uit een receptpagina van de Next.js-site in één verzoek zonder token; een lange tekst in een eigen rij, `$undefined` en `$$`; alleen het recept met deze sleutel telt, en een kapotte pagina geeft de nette melding.
+- `tests/test_reported_bugs.py`: melding #350 van 29 november 2026, met de oude vorm van de pagina ernaast.
+
+## v4.33.0
+
+*English summary: The AH offers are complete again. Around 05:00, when the nightly run fetches the offers, AH returned the bonus without product details (no name, brand, size or photo). The app read that as an empty bonus and fell back on thirty searches for food, which replaced the full list of over 3,100 products with about 480 and left out household and drugstore products. Such a bonus now counts as not ready yet: the previous list stays and the daily task tries AH again about every hour, up to six hours later. The daily run now falls at a different time every day, between 07:30 and 09:00 by default, instead of exactly at 05:00. A promotion with tiers shows its highest discount.*
+
+### Opgelost in 4.33.0
+
+Pull request: [#349](https://github.com/helmerzNL/MealieShopper/pull/349).
+
+- **De aanbiedingen van AH zijn weer compleet.** Rond 05:00, als de nachtelijke run de aanbiedingen ophaalt, gaf AH de bonus zonder productgegevens: naam, merk, maat en foto waren leeg, elke nacht sinds 14 november. De app las dat als een lege bonus en viel zonder melding terug op dertig zoekopdrachten naar etenswaren. Die vervingen de volledige lijst van ruim 3100 producten door een stuk of 480, zonder huishouden, drogisterij en dergelijke. Nu telt een bonus waarin de meeste producten geen naam hebben als nog niet klaar: de vorige lijst blijft staan, Instellingen > Koppelen meldt het, en de dagelijkse taak probeert AH ongeveer elk uur opnieuw (na 45 tot 75 minuten), tot zes uur na de run. Mislukt de bonus van AH om een andere reden, dan staat de reden nu in de log voordat de app terugvalt op de zoekopdrachten.
+- **De dagelijkse run valt elke dag op een ander tijdstip**, standaard tussen 07:30 en 09:00 in plaats van precies om 05:00. Een vast tijdstip herkennen de winkels als automatisch verkeer, en rond 05:00 was de bonus van AH nog niet compleet. Het tijdstip is per dag en per installatie anders en blijft na een herstart hetzelfde. `MEALIESHOPPER_OFFERS_SYNC_HOUR` is nu het hele uur waarop het venster begint, de nieuwe `MEALIESHOPPER_OFFERS_SYNC_SPREAD` hoeveel minuten het duurt (standaard 90, 0 is precies op het uur). Instellingen > Koppelen noemt het venster en de volgende run, en `GET /api/offers/status` geeft `window` (`from` en `until`) in plaats van `hour`.
+- **Een actie met staffels toont de hoogste korting**, bijvoorbeeld 60% bij twee stuks en 50% bij een. De app nam de eerste staffel die AH noemde, nu per product die met de laagste prijs per stuk, in welke volgorde AH ze ook geeft.
+
+## v4.32.1
+
+*English summary: Linking Jumbo no longer ends in two confusing errors when the browser console does not show the login code. Firefox only logs `Prevented navigation to "https://auth.jumbo.com/authorize/resume?state=..."` for the Jumbo login, and the code is only in the `Location` header of that request (Network tab). Pasting that address used to give "This code belongs to a different login attempt" (the `state` in it is Auth0's own) or, without a login in progress, a bare "Jumbo fout". The link now says that the address is not the code and where to find it, the setup guide and Settings > Link > Jumbo show the Network-tab route in a short note under the steps, and a missing login in progress is explained instead of hidden.*
+
+### Opgelost in 4.32.1
+
+Issue: [#347](https://github.com/helmerzNL/MealieShopper/issues/347).
+
+- **Jumbo koppelen: duidelijke melding als de code niet in de console staat.** Na de melding dat de console alleen `Prevented navigation to “https://auth.jumbo.com/authorize/resume?state=...”` toonde en de code niet. Dat adres is het tussenstation waar Auth0 de browser na het inloggen naartoe stuurt; pas het antwoord daarop verwijst naar `jumbo://callbacks/login?code=...`, en de console toont dat adres niet. De code staat dan alleen in de `Location`-header van dat verzoek, in het tabblad **Netwerk**. Plakte je het tussenadres, dan kreeg je "Deze code hoort bij een andere inlogpoging" (het `state=` erin is een eigen waarde van Auth0, niet die van onze inlogpoging) en, zonder lopende login, alleen "Jumbo fout". Nu zegt de koppeling dat dit adres de code niet bevat en waar je de regel `Location: jumbo://callbacks/login?code=...` wel vindt. Tekst zonder `code=` (en geen kale code of refresh-token) krijgt de melding dat er geen code in staat, zonder dat er iets bij Jumbo wordt ingewisseld. Een geplakte regel mag nu ook beginnen met `Location:`.
+- **"Geen lopende Jumbo-login" is weer te lezen.** `_pending` gaf een gewone `RuntimeError`, die de route als 424 "Jumbo fout" meldde, terwijl de tekst zegt wat je moet doen (opnieuw *Inloggen bij Jumbo* kiezen). Het is nu een `JumboAuthError`: een 400 met de tekst zelf.
+- **Een korte uitleg bij de koppeling.** Onder de stappen bij **Instellingen > Koppelen > Jumbo** en in de installatiehulp staat een regel over wat te doen als de console alleen `Prevented navigation to …` toont: de route via het tabblad Netwerk. De handleiding (Nederlands en Engels) beschrijft die route ook, met de twee nieuwe meldingen bij Problemen oplossen.
+
+### Tests in 4.32.1
+
+- `tests/test_reported_bugs.py` (`JumboLoginWithoutConsoleCodeTest`): het tussenadres, met en zonder `https://`, en zonder en met lopende login, geeft de uitleg en nooit "een andere inlogpoging" of "Jumbo fout". De test faalt op de code van 4.32.0.
+- `tests/test_jumbo.py`: het tussenadres en tekst zonder code worden geweigerd zonder iets in te wisselen; een regel met `Location:` ervoor en een kale code worden wel ingewisseld; de route geeft een 400 met de uitleg.
+
+## v4.32.0
+
+*English summary: Offers open fast again after a write to the price catalogue. A single new link or price used to make the whole prepared read model of the shared prices invalid, so every /api/offers until the next start or night took the slow fallbacks (1.4 to 2 s locally, 6.3 s measured on a server), and the next build started from scratch (24 to 31 s). SQLite triggers now mark only the touched products, names and receipt inputs, and the next request updates only those (4 to 6 ms). The answer after a write takes as long as the ready answer (about 0.2 s locally). The nightly run warms the offers again once the background rounds that still write have finished, SQLite reads the database through mmap (on ZFS a scan went from 290 to 80 ms), and the page asks for the offers one round trip after it has loaded instead of after four. The verdict for the offers holds about a quarter fewer objects for the garbage collector.*
+
+### Sneller in 4.32.0
+
+Pull request: [#346](https://github.com/helmerzNL/MealieShopper/pull/346).
+
+- **De aanbiedingen na een schrijfactie.** Een nieuwe koppeling of een prijs, ook van een product dat niet in de aanbieding is, maakte het hele voorbereide leesmodel van de gedeelde prijzen ongeldig. Tot de volgende start of nacht nam elke /api/offers dan de trage weg langs alle folderproducten en alle bonregels: lokaal 1,4 tot 2 s, op de server 6,3 s. Nu schrijven SQLite-triggers per geraakt product, naam, koppeling en bonregel een rij in `shared_price_dirty`, en werkt de volgende aanvraag alleen die rijen af (4 tot 6 ms in plaats van een nieuwe bouw van 24 tot 31 s). De lijst na een schrijfactie duurt nu even lang als een lijst uit een klaar leesmodel, lokaal ongeveer 0,2 s. Een aanvraag werkt hooguit 2048 producten af, de rest gaat op de achtergrond.
+- **Een nieuwe dag** werkt alleen de producten uit de aanbiedingen en die met een aankoop of bonregel na de vorige bouw bij, en een deploy bouwt het leesmodel niet meer opnieuw op: het hangt aan zijn formaat, niet aan de versie van de app.
+- **De nachtelijke run warmt de aanbiedingen nog een keer op** als de rondes voor losse namen en de prijsindex klaar zijn. Op 17-11-2026 schreef de ronde voor losse namen na het opwarmen nog 17 koppelingen, en de eerste bezoeker van die dag wachtte 6,3 s.
+- **Na middernacht** warmt de app de catalogi en de aanbiedingen op. De lijst hangt aan de dag, dus tussen middernacht en de nachtelijke run rekende de eerste bezoeker hem op de aanvraag uit.
+- **SQLite leest de database via mmap** (`MEALIESHOPPER_SQLITE_MMAP_MB`, standaard 1024, 0 zet het uit). Zonder mmap haalt SQLite elke pagina van 4 KB met een eigen leesopdracht op. Op ZFS met records van 128 KB kostte een scan van `offer_history` in de container van productie zo 290 ms, met mmap 80 ms.
+- **De pagina vraagt de aanbiedingen eerder aan.** Na het laden wachtte /api/offers op vier aanvragen na elkaar: de inlogstatus, de installatiehulp, de passkeys en de status van Mealie. De inlogstatus en de installatiehulp gaan nu samen, het scherm opent voor de passkeys en de winkelstatussen, en de eerste dag van de week staat al in de pagina (`data-week-start`, van de server) of in het geheugen van de browser. Met een 4x tragere processor en 4G begon /api/offers zo 0,19 s na het laden in plaats van 0,66 s.
+- **Het mandje van AH** werd met dat eerder openen twee keer opgevraagd: een tweede aanvraag voor dezelfde winkel wacht nu op de eerste.
+- **Minder objecten voor de garbage collector** bij het oordeel van de aanbiedingen. Het hield de folderacties van de hele lijn als dicts vast (bij AH ruim 20.000) en alle bewaarde prijzen van twee weken als rijen (14.700), terwijl het van een folderactie alleen het begin, het eind en de prijs leest en van de prijzen alleen de nieuwste per product. Na een stap in de rekenthread zijn het nu hooguit 64.800 objecten in plaats van 89.400, en het opwarmen van AH duurt met gedeelde prijzen 1,2 s in plaats van 1,5 s.
+
+### Database en back-up in 4.32.0
+
+- Nieuwe tabellen voor het leesmodel van de gedeelde prijzen: `shared_price_dirty`, `shared_price_receipt_keys`, `shared_price_receipt_names` en `shared_price_receipt_prices`, met triggers op de tabellen van de catalogus. Ze zijn afgeleid en staan niet in een back-up. Het formaat van het leesmodel gaat naar `search-v4`, dus de eerste start na de update bouwt het een keer opnieuw op.
+
 ## v4.31.0
 
 *English summary: The week menu has an **Edit week menu** button next to sync. While it is on, you drag meals with the mouse or your finger to another day; hold a meal on the arrow to the previous or next week for a moment and the week menu moves a week, so you can put it in another week. Dropping sends only the new day to Mealie; the meal, its recipe and servings stay as they were.*
